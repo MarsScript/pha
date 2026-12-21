@@ -4,6 +4,7 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1,user-scalable=no,viewport-fit=cover">
 <title>PHA — Paintball Arena</title>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/mqtt/4.3.7/mqtt.min.js" onerror="var s=document.createElement('script');s.src='https://unpkg.com/mqtt@4.3.7/dist/mqtt.min.js';s.onload=function(){if(typeof started!=='undefined'&&started&&!netOnline)connectOnline()};document.head.appendChild(s)"></script>
 <style>
 /* ===== Base Reset & Theme ===== */
 *,*::before,*::after{box-sizing:border-box}
@@ -287,7 +288,7 @@ canvas#c{display:block;width:100vw;height:100dvh;cursor:crosshair}
 <!-- Room & Local Multi-Tab Sync Modal (No Supabase / External Connections) -->
 <div id="netModal" class="panel modal" hidden>
   <h3>Room &amp; Local Sync</h3>
-  <div style="font-size:11.5px;color:#adb5bd;margin-bottom:10px">External Supabase connecting has been removed. Same-browser tabs in the same room sync automatically via local <b>BroadcastChannel</b>.</div>
+  <div style="font-size:11.5px;color:#adb5bd;margin-bottom:10px">Players in the same room sync automatically across devices via shared WebSocket lobby, plus instant same-browser <b>BroadcastChannel</b> sync.</div>
   <div class="field">
     <label for="nRoom">Room Name</label>
     <input id="nRoom" maxlength="24" placeholder="public">
@@ -334,496 +335,388 @@ canvas#c{display:block;width:100vw;height:100dvh;cursor:crosshair}
 
 <script>
 // ============================================================================
-// CORE HELPERS, PRNG & WEB AUDIO SYNTH
+// CORE CONSTANTS, DOM HANDLES, MATH & GAME STATE
 // ============================================================================
 const cv = document.getElementById('c');
 const g = cv.getContext('2d');
-const TAU = Math.PI * 2;
+const AW = 2400, AH = 2400, TAU = Math.PI * 2, MAX_PLAYERS = 12;
+const RED_COL = '#e63946', BLUE_COL = '#3a86ff';
+const RAINBOW_COLS = ['#ff4d6d', '#ffd166', '#4cc9f0', '#80ed99', '#b565f2', '#ff9f1c'];
+
 const R = (a, b) => a + Math.random() * (b - a);
 const cl = (v, a, b) => Math.max(a, Math.min(b, v));
 const D = (a, b) => Math.hypot(a.x - b.x, a.y - b.y);
+const pick = a => a[Math.floor(Math.random() * a.length)];
 const angd = (a, b) => { let d = (b - a) % TAU; if (d > Math.PI) d -= TAU; if (d < -Math.PI) d += TAU; return d; };
-const escHtml = s => String(s ?? '').replace(/[&<>"']/g, ch => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[ch]));
-const seededRng = seed => { let s = (seed >>> 0) || 1; return () => { s = (s + 0x6D2B79F5) >>> 0; let t = Math.imul(s ^ (s >>> 15), 1 | s); t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t; return ((t ^ (t >>> 14)) >>> 0) / 4294967296; }; };
-
-const RED_COL = '#e63946', BLUE_COL = '#3a86ff';
-
-// Procedural Sound Effects (Zero external audio files)
-let actx = null;
-function initAudio() {
-  try {
-    if (!actx) actx = new (window.AudioContext || window.webkitAudioContext)();
-    if (actx.state === 'suspended') actx.resume();
-  } catch (e) {}
+const rs = (i, j, k) => { const v = Math.sin(i * 127.1 + j * 311.7 + k * 74.7) * 43758.5; return v - Math.floor(v); };
+function seededRng(seed) {
+  let s = (seed | 0) || 1;
+  return () => { s = (s * 1664525 + 1013904223) | 0; return ((s >>> 0) % 100000) / 100000; };
 }
-function sfx(type, pitch = 1) {
-  if ((SAVE.settings && SAVE.settings.muted) || !actx) return;
-  try {
-    const now = actx.currentTime;
-    const o = actx.createOscillator(), gn = actx.createGain();
-    o.connect(gn); gn.connect(actx.destination);
-    if (type === 'shoot') {
-      o.type = pitch > 1.5 ? 'sawtooth' : 'square';
-      o.frequency.setValueAtTime(240 * pitch, now);
-      o.frequency.exponentialRampToValueAtTime(75 * pitch, now + 0.06);
-      gn.gain.setValueAtTime(0.045, now);
-      gn.gain.exponentialRampToValueAtTime(0.001, now + 0.065);
-      o.start(now); o.stop(now + 0.07);
-    } else if (type === 'hit') {
-      o.type = 'triangle';
-      o.frequency.setValueAtTime(520, now);
-      o.frequency.exponentialRampToValueAtTime(840, now + 0.04);
-      gn.gain.setValueAtTime(0.06, now);
-      gn.gain.exponentialRampToValueAtTime(0.001, now + 0.05);
-      o.start(now); o.stop(now + 0.055);
-    } else if (type === 'hurt') {
-      o.type = 'sawtooth';
-      o.frequency.setValueAtTime(160, now);
-      o.frequency.exponentialRampToValueAtTime(60, now + 0.12);
-      gn.gain.setValueAtTime(0.07, now);
-      gn.gain.exponentialRampToValueAtTime(0.001, now + 0.13);
-      o.start(now); o.stop(now + 0.14);
-    } else if (type === 'boom') {
-      o.type = 'sawtooth';
-      o.frequency.setValueAtTime(110, now);
-      o.frequency.exponentialRampToValueAtTime(28, now + 0.25);
-      gn.gain.setValueAtTime(0.11, now);
-      gn.gain.exponentialRampToValueAtTime(0.001, now + 0.26);
-      o.start(now); o.stop(now + 0.28);
-    } else if (type === 'tag') {
-      o.type = 'triangle';
-      o.frequency.setValueAtTime(587, now);
-      o.frequency.setValueAtTime(880, now + 0.06);
-      gn.gain.setValueAtTime(0.075, now);
-      gn.gain.exponentialRampToValueAtTime(0.001, now + 0.18);
-      o.start(now); o.stop(now + 0.2);
-    } else if (type === 'chime') {
-      o.type = 'triangle';
-      o.frequency.setValueAtTime(440, now);
-      o.frequency.setValueAtTime(554, now + 0.08);
-      o.frequency.setValueAtTime(659, now + 0.16);
-      gn.gain.setValueAtTime(0.08, now);
-      gn.gain.exponentialRampToValueAtTime(0.001, now + 0.36);
-      o.start(now); o.stop(now + 0.38);
-    }
-  } catch (e) {}
+function escHtml(s) {
+  return String(s ?? '').replace(/[&<>"']/g, ch => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[ch]));
 }
+
+// Unique per-tab session ID so two tabs/browsers never collide
+const myId = 'p_' + Date.now().toString(36) + '_' + Math.random().toString(36).slice(2, 8);
+let me = null, players = [];
+let started = false, shopOpen = false, tabOpen = false, chatOpen = false;
+let shopTab = 'guns', gunCat = 'All', gunOwnedOnly = false, gunQuery = '';
+let rollingCrate = false, lastCrateMsg = 'Pick a crate to roll a new paint!', adsLoaded = false;
+
+let phase = 'lobby', phaseT = 30, curMapIdx = 0, curModeIdx = 0;
+let teamScore = { 1: 0, 2: 0 };
+let votes = { maps: {}, modes: {} };
+let curGeo = { obs: [], cars: [], trees: [], roadStrip: null, walkRects: [], grassRects: [], water: [] };
+
+// Offscreen paint splat layer (600x600 scaled smoothly onto 2400x2400) + fast 60x60 turf grid
+const SPLAT_S = 600, SPLAT_K = SPLAT_S / AW;
+const splatCv = document.createElement('canvas');
+splatCv.width = splatCv.height = SPLAT_S;
+const splatCtx = splatCv.getContext('2d');
+const TURF_N = 60;
+const turfGrid = new Uint8Array(TURF_N * TURF_N);
+
+let bul = [], beams = [], shockwaves = [], parts = [], floatTxt = [];
+let msgs = [], feed = [], tags = [], turrets = [], airDrops = [], powerups = [];
+const POWERUP_META = {
+  speed: { col: '#4cc9f0', sym: '⚡' },
+  shield: { col: '#72efdd', sym: '🛡' },
+  rapid: { col: '#ff9f1c', sym: '🔥' }
+};
+
+const cam = { x: AW / 2, y: AH / 2 };
+let Z = 1.6, DT = 0.016, T0 = 0;
+let shake = 0, nukeFlash = 0, hitMarkT = 0, hurtT = 0, radarT = 0;
+let multiTagCount = 0, multiTagT = 0;
+let assistTarget = null;
+const tapAim = { wx: 0, wy: 0, t: 0, rippleT: 0, hasPoint: false };
+let activeAimPtr = null, key = {}, mx = innerWidth / 2, my = innerHeight / 2;
+let mouseDown = false, touchFiring = false, lastInputMode = 'mouse';
+let lastChatSent = 0;
+
+// Secret cheat code: Left Up Left Right Down Right Left -> Gamma Lazer
+const CHEAT_SEQ = ['ArrowLeft', 'ArrowUp', 'ArrowLeft', 'ArrowRight', 'ArrowDown', 'ArrowRight', 'ArrowLeft'];
+let cheatBuf = [];
 
 // ============================================================================
-// WEAPONS, PAINTS, CRATES, TAG REWARDS, BOUNTIES, MODES, MAPS
+// WEAPONS, PAINTS, CRATES, TAG REWARDS, BOUNTIES, MODES & 6 SQUARE MAPS
 // ============================================================================
 const RAR_LIST = ['Common', 'Rare', 'Epic', 'Legendary', 'Mythic', 'Secret'];
-const RAR_ORDER = { Common: 0, Rare: 1, Epic: 2, Legendary: 3, Mythic: 4, Secret: 5 };
-
 const GUNS = [
-  // Rifles (infinite range until hitting wall, player, turret, or arena border)
-  { id: 'starter', n: 'Starter Marker', cat: 'Rifle', rar: 'Common', cost: 0, dmg: 22, cd: 0.19, mag: 24, rl: 1.2, k: 1, sp: 0.04, v: 940, t: 1.0, spd: 1.0, zoom: 1.0, rects: [[4,-2,9,4,'#5a5a5a'],[11,-2,13,3,'#333']] },
-  { id: 'carbine', n: 'Splash Carbine', cat: 'Rifle', rar: 'Common', cost: 250, dmg: 26, cd: 0.16, mag: 26, rl: 1.25, k: 1, sp: 0.025, v: 1040, t: 1.0, spd: 0.99, zoom: 1.0, rects: [[4,-3,9,5,'#4f5d75'],[11,-2,14,4,'#222']] },
-  { id: 'viper', n: 'Viper AR-9', cat: 'Rifle', rar: 'Rare', cost: 850, dmg: 24, cd: 0.115, mag: 32, rl: 1.35, k: 1, sp: 0.045, v: 1080, t: 1.0, spd: 0.98, zoom: 1.0, rects: [[4,-3,10,5,'#2a3d45'],[12,-2,15,3,'#1a1a1a'],[8,2,3,4,'#111']] },
-  { id: 'burst', n: 'Pulse Burst', cat: 'Rifle', rar: 'Epic', cost: 1600, dmg: 23, cd: 0.36, burst: 3, mag: 30, rl: 1.3, k: 1, sp: 0.015, v: 1200, t: 1.0, spd: 1.0, zoom: 0.96, rects: [[3,-3,11,5,'#3d405b'],[13,-1,15,3,'#222']] },
-  { id: 'spectre', n: 'Spectre Elite', cat: 'Rifle', rar: 'Legendary', cost: 3200, dmg: 34, cd: 0.125, mag: 36, rl: 1.2, k: 1, sp: 0.018, v: 1260, t: 1.0, spd: 0.98, zoom: 0.95, rects: [[3,-3,12,6,'#222228'],[13,-2,17,4,'#444'],[10,-4,5,2,'#111']] },
-  // SMGs
-  { id: 'zip', n: 'Zip Micro', cat: 'SMG', rar: 'Common', cost: 350, dmg: 14, cd: 0.08, mag: 34, rl: 1.1, k: 1, sp: 0.10, v: 820, t: 0.7, spd: 1.1, zoom: 1.04, rects: [[8,-3,10,5,'#333'],[11,2,3,5,'#111']] },
-  { id: 'dual', n: 'Dual Blasters', cat: 'SMG', rar: 'Rare', cost: 1200, dmg: 16, cd: 0.11, dual: 1, mag: 40, rl: 1.4, k: 1, sp: 0.08, v: 880, t: 0.75, spd: 1.08, zoom: 1.03, rects: [[9,-6,11,3,'#333'],[9,3,11,3,'#333']] },
-  { id: 'hornet', n: 'Hornet P-90', cat: 'SMG', rar: 'Epic', cost: 2400, dmg: 17, cd: 0.068, mag: 50, rl: 1.35, k: 1, sp: 0.09, v: 940, t: 0.8, spd: 1.08, zoom: 1.02, rects: [[6,-3,14,6,'#2f3e46'],[19,-1,4,2,'#111']] },
-  { id: 'vector', n: 'Neon Vector', cat: 'SMG', rar: 'Legendary', cost: 4500, dmg: 19, cd: 0.052, mag: 45, rl: 1.15, k: 1, sp: 0.075, v: 1000, t: 0.85, spd: 1.12, zoom: 1.02, rects: [[7,-3,13,5,'#252a34'],[15,2,4,6,'#111']] },
-  // Shotguns
-  { id: 'pump', n: 'Pump Hopper', cat: 'Shotgun', rar: 'Common', cost: 400, dmg: 18, cd: 0.72, mag: 8, rl: 1.5, k: 6, sp: 0.28, v: 780, t: 0.5, spd: 0.96, zoom: 1.02, rects: [[3,-2,10,4,'#6b4423'],[11,-2,14,4,'#666']] },
-  { id: 'breach', n: 'Auto Breacher', cat: 'Shotgun', rar: 'Rare', cost: 1400, dmg: 16, cd: 0.36, mag: 10, rl: 1.55, k: 7, sp: 0.30, v: 820, t: 0.5, spd: 0.95, zoom: 1.0, rects: [[3,-3,11,6,'#3a3a3a'],[12,-2,15,4,'#555']] },
-  { id: 'trench', n: 'Trench Quad', cat: 'Shotgun', rar: 'Epic', cost: 2800, dmg: 17, cd: 0.55, mag: 12, rl: 1.6, k: 10, sp: 0.34, v: 840, t: 0.5, spd: 0.92, zoom: 1.0, rects: [[2,-4,11,7,'#5c3d2e'],[12,-3,16,6,'#444']] },
-  { id: 'dragon', n: 'Dragon Splat', cat: 'Shotgun', rar: 'Mythic', cost: 5500, dmg: 18, cd: 0.42, mag: 12, rl: 1.45, k: 8, sp: 0.26, v: 900, t: 0.55, spd: 0.98, zoom: 1.0, burn: 1, rects: [[2,-4,12,7,'#7a2020'],[13,-3,16,6,'#d97706']] },
-  // Snipers (much faster high-velocity rounds)
-  { id: 'bolt', n: 'Longshot Bolt', cat: 'Sniper', rar: 'Rare', cost: 600, dmg: 85, cd: 0.95, mag: 6, rl: 1.55, k: 1, sp: 0, v: 2100, t: 1.2, spd: 0.92, zoom: 0.78, rects: [[2,-2,10,4,'#2f3e2f'],[11,-1,20,3,'#222'],[14,-4,7,3,'#111']] },
-  { id: 'rail', n: 'Silent Rail', cat: 'Sniper', rar: 'Epic', cost: 2000, dmg: 92, cd: 0.78, mag: 8, rl: 1.4, k: 1, sp: 0, v: 2400, t: 1.25, spd: 0.95, zoom: 0.74, pierce: 1, rects: [[2,-2,11,4,'#2a3a4a'],[12,-1,22,3,'#111'],[13,-4,8,3,'#4cc9f0']] },
-  { id: 'nova', n: 'Nova .50', cat: 'Sniper', rar: 'Legendary', cost: 4800, dmg: 125, cd: 1.05, mag: 5, rl: 1.65, k: 1, sp: 0, v: 2650, t: 1.35, spd: 0.88, zoom: 0.70, pierce: 1, aoe: 40, rects: [[1,-3,12,5,'#333'],[12,-2,24,4,'#181818'],[13,-5,9,3,'#ffd166']] },
-  // Heavy / Launchers / Special
-  { id: 'lmg', n: 'Splatter LMG', cat: 'Heavy', rar: 'Rare', cost: 1500, dmg: 22, cd: 0.11, mag: 90, rl: 2.3, k: 1, sp: 0.095, v: 980, t: 0.95, spd: 0.84, zoom: 0.98, rects: [[3,-4,13,7,'#3c4a3c'],[15,-2,15,4,'#222'],[9,3,6,5,'#555']] },
-  { id: 'mini', n: 'Chroma Mini', cat: 'Heavy', rar: 'Legendary', cost: 3800, dmg: 18, cd: 0.055, spin: 1, mag: 150, rl: 2.4, k: 1, sp: 0.13, v: 1060, t: 0.9, spd: 0.78, zoom: 0.96, rects: [[2,-5,12,10,'#333'],[13,-4,17,8,'#666']] },
-  { id: 'mortar', n: 'Balloon Mortar', cat: 'Launcher', rar: 'Epic', cost: 2200, dmg: 92, cd: 0.95, mag: 6, rl: 1.65, k: 1, sp: 0.02, v: 640, t: 0.68, spd: 0.92, zoom: 0.9, aoe: 92, arc: 1, rects: [[3,-4,16,8,'#556b2f'],[17,-5,4,10,'#222']] },
-  { id: 'bazooka', n: 'Paint Bazooka', cat: 'Launcher', rar: 'Legendary', cost: 6500, dmg: 120, cd: 1.4, mag: 3, rl: 1.85, k: 1, sp: 0, v: 860, t: 1.35, spd: 0.85, zoom: 0.88, aoe: 122, rects: [[1,-4,22,8,'#556b2f'],[22,-5,4,10,'#d62828']] },
-  { id: 'prism', n: 'Prism Beam', cat: 'Special', rar: 'Mythic', cost: 10000, dmg: 30, cd: 0.075, mag: 80, rl: 1.2, k: 1, sp: 0.02, v: 1450, t: 1.0, spd: 1.06, zoom: 0.92, rainbow: 1, rects: [[2,-4,14,7,'#222'],[14,-3,15,5,'#eee']] },
-  // Secret Cheat-Code Weapon (Left Up Left Right Down Right Left)
-  { id: 'gamma', n: 'Gamma Lazer', cat: 'Special', rar: 'Secret', secret: 1, cost: 0, dmg: 10, cd: 0.125, mag: 999, rl: 0.9, k: 1, sp: 0, v: 2600, t: 1.5, spd: 1.02, zoom: 0.95, beam: 1, beamW: 28, rects: [[2,-4,14,8,'#0d2612'],[14,-3,18,6,'#39ff14'],[10,-5,8,2,'#b6ff9c']] },
-  // Secondaries
-  { id: 'pistol', n: 'Sidearm Pop', cat: 'Secondary', rar: 'Common', cost: 0, dmg: 20, cd: 0.24, mag: 14, rl: 0.9, k: 1, sp: 0.03, v: 840, t: 0.7, spd: 1.12, zoom: 1.05, sec: 1, rects: [[9,-2,9,4,'#2a2a2a']] },
-  { id: 'sawed', n: 'Sawed-Off', cat: 'Secondary', rar: 'Rare', cost: 750, dmg: 16, cd: 0.65, mag: 4, rl: 1.1, k: 5, sp: 0.34, v: 760, t: 0.4, spd: 1.1, zoom: 1.05, sec: 1, rects: [[8,-2,9,5,'#6b4423'],[14,-2,6,4,'#555']] },
-  { id: 'flare', n: 'Flare Splat', cat: 'Secondary', rar: 'Epic', cost: 1800, dmg: 65, cd: 1.05, mag: 3, rl: 1.3, k: 1, sp: 0.02, v: 760, t: 0.9, spd: 1.1, zoom: 1.04, aoe: 72, burn: 1, sec: 1, rects: [[8,-3,10,6,'#e63946'],[17,-3,4,6,'#ffd166']] }
+  // Common (5)
+  { id: 'starter', n: 'Starter Marker', cat: 'Rifle', rar: 'Common', cost: 0, dmg: 22, cd: 0.19, mag: 24, rl: 1.2, k: 1, sp: 0.04, v: 940, t: 12, spd: 1.0, zoom: 1.0, rects: [[4, -2, 9, 4, '#5a5a5a'], [11, -2, 13, 3, '#333']] },
+  { id: 'carbine', n: 'Splash Carbine', cat: 'Rifle', rar: 'Common', cost: 250, dmg: 26, cd: 0.16, mag: 26, rl: 1.25, k: 1, sp: 0.025, v: 1040, t: 12, spd: 0.99, zoom: 1.0, rects: [[4, -3, 9, 5, '#4f5d75'], [11, -2, 14, 4, '#222']] },
+  { id: 'sidearm', n: 'Sidearm Pop', cat: 'Secondary', rar: 'Common', sec: 1, cost: 0, dmg: 20, cd: 0.24, mag: 14, rl: 1.0, k: 1, sp: 0.035, v: 880, t: 12, spd: 1.08, zoom: 1.02, rects: [[9, -2, 9, 4, '#2a2a2a']] },
+  { id: 'zip', n: 'Zip Micro', cat: 'SMG', rar: 'Common', cost: 350, dmg: 14, cd: 0.08, mag: 34, rl: 1.1, k: 1, sp: 0.10, v: 820, t: 12, spd: 1.1, zoom: 1.04, rects: [[8, -3, 10, 5, '#333'], [11, 2, 3, 5, '#111']] },
+  { id: 'pump', n: 'Pump Hopper', cat: 'Shotgun', rar: 'Common', cost: 400, dmg: 18, cd: 0.72, mag: 8, rl: 1.5, k: 6, sp: 0.28, v: 780, t: 12, spd: 0.96, zoom: 1.02, rects: [[3, -2, 10, 4, '#6b4423'], [11, -2, 14, 4, '#666']] },
+
+  // Rare (6)
+  { id: 'viper', n: 'Viper AR-9', cat: 'Rifle', rar: 'Rare', cost: 850, dmg: 24, cd: 0.115, mag: 32, rl: 1.35, k: 1, sp: 0.045, v: 1080, t: 12, spd: 0.98, zoom: 1.0, rects: [[4, -3, 10, 5, '#2a3d45'], [12, -2, 15, 3, '#1a1a1a'], [8, 2, 3, 4, '#111']] },
+  { id: 'dual', n: 'Dual Blasters', cat: 'SMG', rar: 'Rare', cost: 1200, dmg: 16, cd: 0.11, mag: 40, rl: 1.4, k: 1, sp: 0.08, v: 880, t: 12, spd: 1.08, zoom: 1.02, rects: [[9, -6, 11, 3, '#333'], [9, 3, 11, 3, '#333']] },
+  { id: 'breach', n: 'Auto Breacher', cat: 'Shotgun', rar: 'Rare', cost: 1400, dmg: 16, cd: 0.36, mag: 10, rl: 1.55, k: 7, sp: 0.30, v: 820, t: 12, spd: 0.95, zoom: 1.0, rects: [[3, -3, 11, 6, '#3a3a3a'], [12, -2, 15, 4, '#555']] },
+  { id: 'bolt', n: 'Longshot Bolt', cat: 'Sniper', rar: 'Rare', cost: 600, dmg: 85, cd: 0.95, mag: 6, rl: 1.55, k: 1, sp: 0, v: 2100, t: 12, spd: 0.92, zoom: 0.78, rects: [[2, -2, 10, 4, '#2f3e2f'], [11, -1, 20, 3, '#222'], [14, -4, 7, 3, '#111']] },
+  { id: 'magnum', n: 'Heavy Pop .44', cat: 'Secondary', rar: 'Rare', sec: 1, cost: 750, dmg: 44, cd: 0.42, mag: 6, rl: 1.3, k: 1, sp: 0.015, v: 1240, t: 12, spd: 1.04, zoom: 1.0, rects: [[7, -2, 12, 4, '#8d99ae'], [7, -3, 5, 6, '#5c4033']] },
+  { id: 'balloon', n: 'Paint Balloon', cat: 'Launcher', rar: 'Rare', cost: 1100, dmg: 75, cd: 0.95, mag: 6, rl: 1.7, k: 1, sp: 0.02, v: 520, t: 0.95, spd: 0.93, zoom: 0.96, arc: 1, aoe: 95, r: 7, rects: [[2, -4, 14, 7, '#4cc9f0'], [15, -5, 6, 9, '#ffd166']] },
+
+  // Epic (5)
+  { id: 'burst', n: 'Pulse Burst', cat: 'Rifle', rar: 'Epic', cost: 1600, dmg: 23, cd: 0.36, burst: 3, mag: 30, rl: 1.3, k: 1, sp: 0.015, v: 1180, t: 12, spd: 1.0, zoom: 0.95, rects: [[3, -3, 11, 5, '#3d405b'], [13, -1, 15, 3, '#222']] },
+  { id: 'hornet', n: 'Hornet P-90', cat: 'SMG', rar: 'Epic', cost: 2400, dmg: 17, cd: 0.068, mag: 50, rl: 1.35, k: 1, sp: 0.09, v: 940, t: 12, spd: 1.08, zoom: 1.01, rects: [[6, -3, 14, 6, '#2f3e46'], [19, -1, 4, 2, '#111']] },
+  { id: 'trench', n: 'Trench Quad', cat: 'Shotgun', rar: 'Epic', cost: 2800, dmg: 17, cd: 0.55, mag: 12, rl: 1.6, k: 10, sp: 0.34, v: 840, t: 12, spd: 0.92, zoom: 1.0, rects: [[2, -4, 11, 7, '#5c3d2e'], [12, -3, 16, 6, '#444']] },
+  { id: 'rail', n: 'Silent Rail', cat: 'Sniper', rar: 'Epic', cost: 2000, dmg: 92, cd: 0.78, mag: 8, rl: 1.4, k: 1, sp: 0, v: 2400, t: 12, spd: 0.95, zoom: 0.74, pierce: 1, rects: [[2, -2, 11, 4, '#2a3a4a'], [12, -1, 22, 3, '#111'], [13, -4, 8, 3, '#4cc9f0']] },
+  { id: 'splat_p', n: 'Auto Pistol', cat: 'Secondary', rar: 'Epic', sec: 1, cost: 1800, dmg: 16, cd: 0.11, mag: 22, rl: 1.1, k: 1, sp: 0.065, v: 980, t: 12, spd: 1.07, zoom: 1.02, rects: [[8, -3, 11, 5, '#495057'], [11, 2, 3, 4, '#b565f2']] },
+
+  // Legendary (5)
+  { id: 'spectre', n: 'Spectre Elite', cat: 'Rifle', rar: 'Legendary', cost: 3200, dmg: 34, cd: 0.125, mag: 36, rl: 1.2, k: 1, sp: 0.018, v: 1260, t: 12, spd: 0.98, zoom: 0.94, rects: [[3, -3, 12, 6, '#222228'], [13, -2, 17, 4, '#444'], [10, -4, 5, 2, '#111']] },
+  { id: 'vector', n: 'Neon Vector', cat: 'SMG', rar: 'Legendary', cost: 4500, dmg: 19, cd: 0.052, mag: 45, rl: 1.15, k: 1, sp: 0.075, v: 1000, t: 12, spd: 1.12, zoom: 1.02, rects: [[7, -3, 13, 5, '#252a34'], [15, 2, 4, 6, '#111']] },
+  { id: 'nova', n: 'Nova .50', cat: 'Sniper', rar: 'Legendary', cost: 4800, dmg: 125, cd: 1.05, mag: 5, rl: 1.7, k: 1, sp: 0, v: 2650, t: 12, spd: 0.88, zoom: 0.70, pierce: 1, rects: [[1, -3, 12, 5, '#222'], [12, -2, 24, 4, '#181818'], [11, -5, 9, 3, '#ff9f1c']] },
+  { id: 'lmg', n: 'Drum Sweeper', cat: 'Heavy', rar: 'Legendary', cost: 3800, dmg: 24, cd: 0.095, mag: 80, rl: 2.2, k: 1, sp: 0.075, v: 1020, t: 12, spd: 0.84, zoom: 0.96, rects: [[2, -4, 15, 8, '#3b4252'], [16, -2, 14, 4, '#1a1a1a'], [8, 4, 6, 4, '#ff9f1c']] },
+  { id: 'mortar', n: 'Balloon Mortar', cat: 'Launcher', rar: 'Legendary', cost: 4200, dmg: 105, cd: 1.15, mag: 5, rl: 1.85, k: 1, sp: 0.03, v: 580, t: 0.95, spd: 0.88, zoom: 0.92, arc: 1, aoe: 125, r: 9, rects: [[1, -5, 16, 10, '#556b2f'], [16, -6, 6, 12, '#ff9f1c']] },
+
+  // Mythic (4)
+  { id: 'dragon', n: 'Dragon Splat', cat: 'Shotgun', rar: 'Mythic', cost: 5500, dmg: 18, cd: 0.42, mag: 12, rl: 1.45, k: 8, sp: 0.26, v: 900, t: 12, spd: 0.98, zoom: 1.0, burn: 1, rects: [[2, -4, 12, 7, '#7a2020'], [13, -3, 16, 6, '#d97706']] },
+  { id: 'minigun', n: 'Chroma Mini', cat: 'Heavy', rar: 'Mythic', cost: 9500, dmg: 18, cd: 0.048, mag: 100, rl: 2.5, k: 1, sp: 0.095, v: 1080, t: 12, spd: 0.80, zoom: 0.94, rects: [[0, -5, 14, 10, '#222'], [14, -4, 16, 2, '#ff4d6d'], [14, -1, 16, 2, '#ffd166'], [14, 2, 16, 2, '#4cc9f0']] },
+  { id: 'bazooka', n: 'Paint Bazooka', cat: 'Launcher', rar: 'Mythic', cost: 8500, dmg: 130, cd: 1.35, mag: 4, rl: 2.1, k: 1, sp: 0.01, v: 1050, t: 12, spd: 0.82, zoom: 0.90, aoe: 140, r: 8, rects: [[2, -4, 22, 7, '#556b2f'], [22, -5, 4, 9, '#d62828']] },
+  { id: 'prism', n: 'Prism Beam', cat: 'Special', rar: 'Mythic', cost: 12000, dmg: 40, cd: 0.14, mag: 40, rl: 1.5, k: 1, sp: 0.01, v: 1650, t: 12, spd: 1.02, zoom: 0.92, pierce: 1, rects: [[3, -3, 13, 6, '#4cc9f0'], [15, -2, 14, 4, '#fff']] },
+
+  // Secret (1) — Unlocked with ArrowLeft ArrowUp ArrowLeft ArrowRight ArrowDown ArrowRight ArrowLeft
+  { id: 'gamma', n: 'Gamma Lazer', cat: 'Special', rar: 'Secret', secret: 1, cost: 0, dmg: 10, cd: 0.125, mag: 999, rl: 0.4, k: 1, sp: 0, v: 2600, t: 12, spd: 1.06, zoom: 0.95, beam: 1, width: 28, rects: [[2, -5, 14, 10, '#0f3d16'], [15, -3, 16, 6, '#39ff14'], [18, -1, 13, 2, '#e3ffd9']] }
 ];
-const gunById = id => GUNS.find(w => w.id === id) || GUNS[0];
 
 const PAINTS = [
-  { id: 'slate', n: 'Classic Slate', rar: 'Common', cost: 0, col: '#ffd166' },
-  { id: 'crimson', n: 'Hot Crimson', rar: 'Common', cost: 200, col: '#ff4d6d' },
-  { id: 'cobalt', n: 'Electric Blue', rar: 'Common', cost: 200, col: '#4cc9f0' },
-  { id: 'lime', n: 'Acid Lime', rar: 'Rare', cost: 450, col: '#80ed99' },
-  { id: 'amber', n: 'Solar Amber', rar: 'Rare', cost: 450, col: '#ff9f1c' },
-  { id: 'violet', n: 'Neon Violet', rar: 'Epic', cost: 900, col: '#b565f2' },
-  { id: 'mint', n: 'Cyber Mint', rar: 'Epic', cost: 900, col: '#2ec4b6' },
-  { id: 'gold', n: 'Solid Gold', rar: 'Legendary', cost: 1800, col: '#ffd700' },
-  { id: 'plasma', n: 'Plasma Rainbow', rar: 'Mythic', cost: 3500, col: '#ff66cc', rainbow: 1 }
+  { id: 'team', n: 'Team Standard', rar: 'Common', cost: 0, col: null },
+  { id: 'crimson', n: 'Crimson Pop', rar: 'Common', cost: 180, col: '#e63946' },
+  { id: 'cobalt', n: 'Cobalt Splash', rar: 'Common', cost: 180, col: '#3a86ff' },
+  { id: 'lime', n: 'Electric Lime', rar: 'Rare', cost: 420, col: '#80ed99' },
+  { id: 'gold', n: 'Solar Gold', rar: 'Rare', cost: 450, col: '#ffd166' },
+  { id: 'cyan', n: 'Cyber Cyan', rar: 'Epic', cost: 800, col: '#4cc9f0' },
+  { id: 'violet', n: 'Ultra Violet', rar: 'Epic', cost: 850, col: '#b565f2' },
+  { id: 'coral', n: 'Sunset Coral', rar: 'Legendary', cost: 1400, col: '#ff6b6b' },
+  { id: 'toxic', n: 'Gamma Acid', rar: 'Legendary', cost: 1600, col: '#39ff14' },
+  { id: 'rainbow', n: 'Chroma Prism', rar: 'Mythic', cost: 3200, rainbow: 1, col: '#ff4d6d' }
 ];
-const paintById = id => PAINTS.find(p => p.id === id) || PAINTS[0];
 
 const CRATES = [
-  { id: 'basic', n: 'Splash Case', cost: 150, desc: 'Common–Epic paints', weights: { Common: 55, Rare: 30, Epic: 12, Legendary: 3, Mythic: 0 } },
-  { id: 'tact', n: 'Tactical Case', cost: 400, desc: 'Higher Rare–Legendary odds', weights: { Common: 20, Rare: 42, Epic: 26, Legendary: 10, Mythic: 2 } },
-  { id: 'vault', n: 'Mythic Vault', cost: 900, desc: 'Best Legendary & Mythic odds', weights: { Common: 0, Rare: 22, Epic: 40, Legendary: 28, Mythic: 10 } }
+  { id: 'starter', n: 'Starter Paint Case', cost: 250, desc: 'Mostly Common & Rare paints with a chance at Epic.', weights: { Common: 55, Rare: 32, Epic: 10, Legendary: 2.5, Mythic: 0.5 } },
+  { id: 'pro', n: 'Pro Splash Case', cost: 650, desc: 'Boosted Epic & Legendary paint odds.', weights: { Common: 15, Rare: 35, Epic: 32, Legendary: 15, Mythic: 3 } },
+  { id: 'mythic', n: 'Mythic Vault', cost: 1400, desc: 'Highest chance at Chroma Prism & Legendary paints.', weights: { Common: 0, Rare: 18, Epic: 34, Legendary: 34, Mythic: 14 } }
 ];
 
 const TAG_REWARDS = [
-  { id: 'radar', key: '3', n: 'RADAR', req: 3, ico: '📡', desc: 'Reveals all enemies on the minimap for 10s.' },
-  { id: 'turret', key: '4', n: 'TURRET', req: 6, ico: '🔫', desc: 'Deploys an auto-targeting paint turret.' },
-  { id: 'air', key: '5', n: 'AIR SPLAT', req: 10, ico: '💥', desc: 'Calls a 6-bomb paint airstrike at your aim spot.' },
-  { id: 'nuke', key: '6', n: 'MEGA SPLASH', req: 15, ico: '⭐', desc: 'Massive paint shockwave tagging nearby foes!' }
+  { id: 'radar', key: '3', req: 3, ico: '📡', n: 'Radar Scan', desc: 'Reveals all enemies on the minimap for 10s.' },
+  { id: 'turret', key: '4', req: 5, ico: '🤖', n: 'Paint Turret', desc: 'Deploys an auto-targeting paint turret for 32s.' },
+  { id: 'air', key: '5', req: 8, ico: '✈️', n: 'Air Splat', desc: 'Calls 6 paint bombs down on your target zone.' },
+  { id: 'nuke', key: '6', req: 12, ico: '💥', n: 'Mega Splash', desc: 'Unleashes a massive paint shockwave around you.' }
 ];
 
 const BOUNTIES = [
-  { id: 'tags5', n: 'Splatter Pro', desc: 'Land 5 tags', goal: 5, stat: 'bTags', reward: 250 },
-  { id: 'wins1', n: 'Champion', desc: 'Win 1 match', goal: 1, stat: 'bWins', reward: 400 },
-  { id: 'dmg500', n: 'Heavy Hitter', desc: 'Deal 500 paint damage', goal: 500, stat: 'bDmg', reward: 300 }
+  { id: 'b1', n: 'First Blood', stat: 'totalTags', goal: 5, reward: 200, desc: 'Tag 5 opponents' },
+  { id: 'b2', n: 'Paint Veteran', stat: 'totalTags', goal: 25, reward: 600, desc: 'Tag 25 opponents' },
+  { id: 'b3', n: 'Heavy Hitter', stat: 'bDmg', goal: 1500, reward: 450, desc: 'Deal 1,500 paint damage' },
+  { id: 'b4', n: 'Arena Champ', stat: 'wins', goal: 3, reward: 800, desc: 'Win 3 matches' }
 ];
 
 const MODES = [
-  { id: 'TDM', n: 'TDM', team: 1, target: 30, dur: 180 },
-  { id: 'FFA', n: 'FFA', team: 0, target: 20, dur: 180 },
-  { id: 'KC', n: 'Tag Confirm', team: 1, target: 25, dur: 180 },
-  { id: 'TURF', n: 'Paint Turf', team: 1, target: 100, dur: 120 }
+  { id: 'TDM', n: 'TDM', team: 1, win: 25 },
+  { id: 'FFA', n: 'FFA', team: 0, win: 20 },
+  { id: 'KC', n: 'Tag Confirm', team: 1, win: 20 },
+  { id: 'TURF', n: 'Paint Turf', team: 1, win: 100 }
 ];
 
-// ---------- 6 Square Arena Maps (2400 x 2400) ----------
-const AW = 2400, AH = 2400, GW = 96, GH = 96, CELL_G = 25, MAX_PLAYERS = 12;
 const MAPS = [
-  {
-    id: 'solis', n: 'Solis Court', bg: 'road', mid: 'grass',
-    build() {
-      const obs = [
-        { x: 1050, y: 1050, w: 300, h: 300, k: 'water', low: 1 },
-        { x: 520, y: 280, w: 260, h: 200, c: '#7a5c58', k: 'house', f: 2 },
-        { x: 1620, y: 280, w: 260, h: 200, c: '#6b705c', k: 'house', f: 2 },
-        { x: 520, y: 1920, w: 260, h: 200, c: '#8d6e63', k: 'house', f: 2 },
-        { x: 1620, y: 1920, w: 260, h: 200, c: '#7f5539', k: 'house', f: 2 },
-        { x: 280, y: 780, w: 90, h: 240, c: '#4a5568', k: 'tower', f: 2 },
-        { x: 280, y: 1380, w: 90, h: 240, c: '#4a5568', k: 'tower', f: 2 },
-        { x: 2030, y: 780, w: 90, h: 240, c: '#4a5568', k: 'tower', f: 2 },
-        { x: 2030, y: 1380, w: 90, h: 240, c: '#4a5568', k: 'tower', f: 2 },
-        { x: 1060, y: 340, w: 280, h: 86, c: '#3d5a80', k: 'shop', f: 2 },
-        { x: 1060, y: 1974, w: 280, h: 86, c: '#3d5a80', k: 'shop', f: 2 },
-        { x: 740, y: 980, w: 100, h: 440, c: '#5c677d', k: 'tower', f: 2 },
-        { x: 1560, y: 980, w: 100, h: 440, c: '#5c677d', k: 'tower', f: 2 }
-      ];
-      const cars = [
-        { x: 520, y: 820, a: 0, col: '#c1121f' }, { x: 520, y: 1580, a: Math.PI, col: '#e9c46a' },
-        { x: 1880, y: 820, a: Math.PI, col: '#2a9d8f' }, { x: 1880, y: 1580, a: 0, col: '#457b9d' },
-        { x: 1200, y: 720, a: 0, col: '#f4f1de' }, { x: 1200, y: 1680, a: Math.PI, col: '#6d597a' }
-      ];
-      const trees = [[390,340,22],[390,2060,22],[2010,340,22],[2010,2060,22],[940,780,16],[1460,780,16],[940,1620,16],[1460,1620,16],[1200,150,20],[1200,2250,20]];
-      const walkRects = [[880, 820, 640, 760]];
-      const grassRects = [[450,210,400,340],[1550,210,400,340],[450,1850,400,340],[1550,1850,400,340]];
-      return { obs, cars, trees, walkRects, grassRects };
-    }
-  },
-  {
-    id: 'field', n: 'Field', bg: 'grass', mid: 'grass', fieldMark: 1,
-    build() {
-      // Plain open paintball field with zero blocking structures
-      return { obs: [], cars: [], trees: [], walkRects: [], grassRects: [] };
-    }
-  },
-  {
-    id: 'arena', n: 'Arena', bg: 'conc', mid: 'grass', arenaMark: 1,
-    build() {
-      // Symmetrical square arena with clean walls for cover
-      const obs = [
-        { x: 1090, y: 1090, w: 220, h: 220, c: '#3d405b', k: 'tower', f: 2 },
-        { x: 1020, y: 500, w: 360, h: 68, c: '#4a5568', k: 'cont', f: 1 },
-        { x: 1020, y: 1832, w: 360, h: 68, c: '#4a5568', k: 'cont', f: 1 },
-        { x: 520, y: 1010, w: 72, h: 380, c: '#c1121f', k: 'cont', f: 1 },
-        { x: 1808, y: 1010, w: 72, h: 380, c: '#3a86ff', k: 'cont', f: 1 },
-        { x: 640, y: 560, w: 120, h: 68, c: '#5c677d', k: 'cont', f: 1 },
-        { x: 1640, y: 560, w: 120, h: 68, c: '#5c677d', k: 'cont', f: 1 },
-        { x: 640, y: 1772, w: 120, h: 68, c: '#5c677d', k: 'cont', f: 1 },
-        { x: 1640, y: 1772, w: 120, h: 68, c: '#5c677d', k: 'cont', f: 1 }
-      ];
-      return { obs, cars: [], trees: [], walkRects: [], grassRects: [] };
-    }
-  },
-  {
-    id: 'docks', n: 'Docks Yard', bg: 'conc', mid: 'road',
-    build() {
-      const obs = [
-        { x: 420, y: 240, w: 220, h: 80, c: '#c1121f', k: 'cont', f: 1 },
-        { x: 420, y: 2080, w: 220, h: 80, c: '#457b9d', k: 'cont', f: 1 },
-        { x: 1760, y: 240, w: 220, h: 80, c: '#2a9d8f', k: 'cont', f: 1 },
-        { x: 1760, y: 2080, w: 220, h: 80, c: '#e9c46a', k: 'cont', f: 1 },
-        { x: 320, y: 1050, w: 80, h: 300, c: '#e76f51', k: 'cont', f: 1 },
-        { x: 2000, y: 1050, w: 80, h: 300, c: '#6d597a', k: 'cont', f: 1 },
-        { x: 690, y: 690, w: 240, h: 80, c: '#2a9d8f', k: 'cont', f: 1 },
-        { x: 690, y: 1630, w: 240, h: 80, c: '#c1121f', k: 'cont', f: 1 },
-        { x: 1470, y: 690, w: 240, h: 80, c: '#457b9d', k: 'cont', f: 1 },
-        { x: 1470, y: 1630, w: 240, h: 80, c: '#e76f51', k: 'cont', f: 1 },
-        { x: 1040, y: 1110, w: 320, h: 180, c: '#495057', k: 'tower', f: 3, heli: 1 },
-        { x: 960, y: 390, w: 80, h: 240, c: '#6c757d', k: 'cont', f: 1 },
-        { x: 1360, y: 390, w: 80, h: 240, c: '#8d99ae', k: 'cont', f: 1 },
-        { x: 960, y: 1770, w: 80, h: 240, c: '#8d99ae', k: 'cont', f: 1 },
-        { x: 1360, y: 1770, w: 80, h: 240, c: '#6c757d', k: 'cont', f: 1 }
-      ];
-      const cars = [{ x: 1200, y: 180, a: 0, col: '#f4f1de' }, { x: 1200, y: 2220, a: Math.PI, col: '#457b9d' }];
-      return { obs, cars, trees: [], walkRects: [], grassRects: [], water: [{ x: 0, y: 0, w: AW, h: 70 }, { x: 0, y: AH - 70, w: AW, h: 70 }] };
-    }
-  },
-  {
-    id: 'desert', n: 'Desert Depot', bg: 'sand', mid: 'road',
-    build() {
-      const obs = [
-        { x: 350, y: 420, w: 210, h: 150, c: '#9c6644', k: 'house', f: 2 },
-        { x: 350, y: 1830, w: 210, h: 150, c: '#a68a64', k: 'house', f: 2 },
-        { x: 1840, y: 420, w: 210, h: 150, c: '#9c6644', k: 'house', f: 2 },
-        { x: 1840, y: 1830, w: 210, h: 150, c: '#a68a64', k: 'house', f: 2 },
-        { x: 780, y: 940, w: 120, h: 520, c: '#3d405b', k: 'tower', f: 2 },
-        { x: 1500, y: 940, w: 120, h: 520, c: '#3d405b', k: 'tower', f: 2 },
-        { x: 1060, y: 280, w: 280, h: 170, c: '#5e548e', k: 'shop', f: 2 },
-        { x: 1060, y: 1950, w: 280, h: 170, c: '#5e548e', k: 'shop', f: 2 },
-        { x: 1135, y: 1135, w: 130, h: 130, c: '#22333b', k: 'tower', f: 4 }
-      ];
-      const cars = [
-        { x: 1200, y: 780, a: Math.PI / 2, col: '#2b2d33' }, { x: 1200, y: 1620, a: -Math.PI / 2, col: '#2b2d33' },
-        { x: 600, y: 1200, a: 0, col: '#c1121f' }, { x: 1800, y: 1200, a: Math.PI, col: '#e9c46a' },
-        { x: 800, y: 340, a: 0.2, col: '#f4f1de' }, { x: 1600, y: 2060, a: Math.PI + 0.2, col: '#2a9d8f' }
-      ];
-      const roadStrip = { x: 0, y: 1070, w: AW, h: 260 };
-      const trees = [[260,210,16],[2140,210,16],[260,2190,16],[2140,2190,16],[980,620,14],[1420,1780,14]];
-      return { obs, cars, trees, walkRects: [], grassRects: [], roadStrip };
-    }
-  },
-  {
-    id: 'mall', n: 'Plaza Mall', bg: 'walk', mid: 'road',
-    build() {
-      const obs = [
-        { x: 960, y: 940, w: 480, h: 520, c: '#8d99ae', k: 'tower', f: 3, heli: 1 },
-        { x: 380, y: 260, w: 320, h: 150, c: '#4a5568', k: 'shop', f: 2 },
-        { x: 1700, y: 260, w: 320, h: 150, c: '#4a5568', k: 'shop', f: 2 },
-        { x: 380, y: 1990, w: 320, h: 150, c: '#4a5568', k: 'shop', f: 2 },
-        { x: 1700, y: 1990, w: 320, h: 150, c: '#4a5568', k: 'shop', f: 2 },
-        { x: 310, y: 980, w: 130, h: 440, c: '#2f4858', k: 'shop', f: 1 },
-        { x: 1960, y: 980, w: 130, h: 440, c: '#2f4858', k: 'shop', f: 1 },
-        { x: 680, y: 1120, w: 96, h: 160, k: 'water', low: 1 },
-        { x: 1624, y: 1120, w: 96, h: 160, k: 'water', low: 1 }
-      ];
-      const cars = [
-        { x: 1200, y: 250, a: 0, col: '#c1121f' }, { x: 1200, y: 2150, a: Math.PI, col: '#2a9d8f' },
-        { x: 740, y: 690, a: 0, col: '#e9c46a' }, { x: 1660, y: 1710, a: Math.PI, col: '#457b9d' }
-      ];
-      const trees = [[560,790,18],[1840,790,18],[560,1610,18],[1840,1610,18],[860,310,16],[1540,310,16],[860,2090,16],[1540,2090,16]];
-      const grassRects = [[790,230,150,170],[1460,230,150,170],[790,2000,150,170],[1460,2000,150,170]];
-      return { obs, cars, trees, walkRects: [], grassRects };
-    }
-  }
+  { id: 'field', n: 'Field', bg: 'grass', fieldMark: 1 },
+  { id: 'arena', n: 'Arena', bg: 'conc', arenaMark: 1 },
+  { id: 'solis', n: 'Solis Court', bg: 'road' },
+  { id: 'docks', n: 'Docks Yard', bg: 'conc' },
+  { id: 'depot', n: 'Desert Depot', bg: 'sand' },
+  { id: 'mall', n: 'Plaza Mall', bg: 'walk' }
 ];
 
-// ============================================================================
-// LOCAL SAVE & LOCAL ACCOUNTS (100% Private Browser Storage, Zero Supabase!)
-// ============================================================================
-const SAVE_KEY = 'pha_save_v2';
-const ACCTS_KEY = 'pha_local_accts_v1';
-const ACTIVE_ACCT_KEY = 'pha_active_acct_v1';
+const gunById = id => GUNS.find(w => w.id === id) || GUNS[0];
+const curGun = p => gunById(p && p.slot === 1 ? p.sec : (p ? p.gun : 'starter'));
+const paintById = id => PAINTS.find(pt => pt.id === id) || PAINTS[0];
+function teamColor(p) {
+  if (!p) return '#ffd166';
+  if (MODES[curModeIdx].team) return p.team === 1 ? RED_COL : BLUE_COL;
+  const pt = paintById(p.paint);
+  if (pt.rainbow) return RAINBOW_COLS[Math.floor(T0 * 5) % RAINBOW_COLS.length];
+  return pt.col || '#ffd166';
+}
+function paintColor(p) {
+  const pt = paintById(p.paint);
+  if (pt.rainbow) return RAINBOW_COLS[Math.floor(T0 * 6 + (p.x || 0) * 0.01) % RAINBOW_COLS.length];
+  if (pt.col) return pt.col;
+  return MODES[curModeIdx].team ? (p.team === 1 ? RED_COL : BLUE_COL) : '#ffd166';
+}
 
-const DEFAULT_SETTINGS = {
-  aimAssist: 'soft', // 'off' | 'soft' | 'strong'
-  viewRange: 'close', // 'close' | 'normal' | 'wide'
-  touchMode: 'auto', // 'auto' | 'on' | 'off'
-  tapFace: true,
-  crosshair: true,
-  showRings: true,
-  muted: false
-};
-function freshSave() {
+// ============================================================================
+// LOCAL SAVE & LOCAL ACCOUNT SYSTEM (No External DB / No Supabase)
+// ============================================================================
+const SAVE_KEY = 'pha_arena_save_v2';
+const ACCTS_KEY = 'pha_arena_accts_v2';
+const CUR_ACCT_KEY = 'pha_arena_user_v2';
+
+function defaultSave() {
   return {
-    name: 'Player',
-    credits: 500,
-    xp: 0,
-    lvl: 1,
-    ownedGuns: ['starter', 'pistol'],
-    eqGun: 'starter',
-    ownedPaints: ['slate'],
-    eqPaint: 'slate',
-    totalTags: 0,
-    totalDeaths: 0,
-    totalDmg: 0,
-    wins: 0,
-    matches: 0,
-    bTags: 0,
-    bWins: 0,
-    bDmg: 0,
-    bClaimed: {},
-    settings: { ...DEFAULT_SETTINGS }
+    name: 'Player' + Math.floor(R(100, 999)),
+    credits: 500, lvl: 1, xp: 0,
+    ownedGuns: ['starter', 'sidearm'],
+    eqGun: 'starter', eqSec: 'sidearm',
+    ownedPaints: ['team'], eqPaint: 'team',
+    totalTags: 0, totalDeaths: 0, totalDmg: 0, bDmg: 0,
+    wins: 0, matches: 0, bClaimed: {},
+    settings: { aimAssist: 'soft', viewRange: 'close', touchMode: 'auto', tapFace: true, crosshair: true, showRings: true, muted: false }
   };
 }
-let SAVE = freshSave();
-let activeUser = null;
-let authMode = 'login';
+let SAVE = defaultSave();
+let curAcctUser = null, authMode = 'login';
 
-function sanitizeSave(raw) {
-  const s = freshSave();
-  if (!raw || typeof raw !== 'object') return s;
-  s.name = typeof raw.name === 'string' && raw.name.trim() ? raw.name.trim().slice(0, 16) : 'Player';
-  s.credits = Number.isFinite(raw.credits) ? Math.max(0, Math.floor(raw.credits)) : 500;
-  s.xp = Number.isFinite(raw.xp) ? Math.max(0, Math.floor(raw.xp)) : 0;
-  s.lvl = Number.isFinite(raw.lvl) ? Math.max(1, Math.floor(raw.lvl)) : 1;
-  s.ownedGuns = Array.isArray(raw.ownedGuns) ? Array.from(new Set(['starter', 'pistol', ...raw.ownedGuns.filter(id => GUNS.some(w => w.id === id))])) : ['starter', 'pistol'];
-  s.eqGun = s.ownedGuns.includes(raw.eqGun) ? raw.eqGun : 'starter';
-  s.ownedPaints = Array.isArray(raw.ownedPaints) ? Array.from(new Set(['slate', ...raw.ownedPaints.filter(id => PAINTS.some(p => p.id === id))])) : ['slate'];
-  s.eqPaint = s.ownedPaints.includes(raw.eqPaint) ? raw.eqPaint : 'slate';
-  s.totalTags = Math.max(0, raw.totalTags | 0);
-  s.totalDeaths = Math.max(0, raw.totalDeaths | 0);
-  s.totalDmg = Math.max(0, raw.totalDmg | 0);
-  s.wins = Math.max(0, raw.wins | 0);
-  s.matches = Math.max(0, raw.matches | 0);
-  s.bTags = Math.max(0, raw.bTags | 0);
-  s.bWins = Math.max(0, raw.bWins | 0);
-  s.bDmg = Math.max(0, raw.bDmg | 0);
-  s.bClaimed = raw.bClaimed && typeof raw.bClaimed === 'object' ? { ...raw.bClaimed } : {};
-  if (raw.settings && typeof raw.settings === 'object') {
-    s.settings = {
-      aimAssist: ['off', 'soft', 'strong'].includes(raw.settings.aimAssist) ? raw.settings.aimAssist : 'soft',
-      viewRange: ['close', 'normal', 'wide'].includes(raw.settings.viewRange) ? raw.settings.viewRange : 'close',
-      touchMode: ['auto', 'on', 'off'].includes(raw.settings.touchMode) ? raw.settings.touchMode : 'auto',
-      tapFace: raw.settings.tapFace !== undefined ? !!raw.settings.tapFace : true,
-      crosshair: raw.settings.crosshair !== undefined ? !!raw.settings.crosshair : true,
-      showRings: raw.settings.showRings !== undefined ? !!raw.settings.showRings : true,
-      muted: !!raw.settings.muted
-    };
-  }
-  return s;
-}
-function loadAccts() {
+function readAccts() {
   try { return JSON.parse(localStorage.getItem(ACCTS_KEY) || '{}') || {}; } catch (e) { return {}; }
 }
-function saveAccts(obj) {
-  try { localStorage.setItem(ACCTS_KEY, JSON.stringify(obj)); } catch (e) {}
+function writeAccts(map) {
+  try { localStorage.setItem(ACCTS_KEY, JSON.stringify(map)); } catch (e) {}
 }
-function simpleHash(str) {
-  let h = 2166136261 >>> 0;
-  for (let i = 0; i < str.length; i++) { h ^= str.charCodeAt(i); h = Math.imul(h, 16777619) >>> 0; }
-  return h.toString(16);
+function hashPass(u, p) {
+  const s = 'pha_salt_' + u.toLowerCase() + ':' + p;
+  let h = 2166136261;
+  for (let i = 0; i < s.length; i++) { h ^= s.charCodeAt(i); h = Math.imul(h, 16777619); }
+  return (h >>> 0).toString(36);
 }
-function loadData() {
-  try {
-    const acct = localStorage.getItem(ACTIVE_ACCT_KEY);
-    const accts = loadAccts();
-    if (acct && accts[acct]) {
-      activeUser = acct;
-      SAVE = sanitizeSave(accts[acct].save);
-    } else {
-      activeUser = null;
-      SAVE = sanitizeSave(JSON.parse(localStorage.getItem(SAVE_KEY) || 'null'));
-    }
-  } catch (e) {
-    SAVE = freshSave();
-  }
-  updateAcctUI();
+function mergeSave(raw) {
+  const d = defaultSave();
+  if (!raw || typeof raw !== 'object') return d;
+  return {
+    ...d, ...raw,
+    ownedGuns: Array.isArray(raw.ownedGuns) && raw.ownedGuns.length ? [...new Set(['starter', 'sidearm', ...raw.ownedGuns])] : d.ownedGuns,
+    ownedPaints: Array.isArray(raw.ownedPaints) && raw.ownedPaints.length ? [...new Set(['team', ...raw.ownedPaints])] : d.ownedPaints,
+    bClaimed: raw.bClaimed && typeof raw.bClaimed === 'object' ? raw.bClaimed : {},
+    settings: { ...d.settings, ...(raw.settings || {}) }
+  };
 }
 function saveData() {
   try {
     localStorage.setItem(SAVE_KEY, JSON.stringify(SAVE));
-    if (activeUser) {
-      const accts = loadAccts();
-      if (accts[activeUser]) { accts[activeUser].save = SAVE; saveAccts(accts); }
+    if (curAcctUser) {
+      const accts = readAccts();
+      if (accts[curAcctUser]) { accts[curAcctUser].save = SAVE; writeAccts(accts); }
     }
   } catch (e) {}
 }
-function grantXp(amt) {
-  SAVE.xp += amt;
+function loadData() {
+  try {
+    const u = localStorage.getItem(CUR_ACCT_KEY);
+    if (u) {
+      const accts = readAccts();
+      if (accts[u] && accts[u].save) { curAcctUser = u; SAVE = mergeSave(accts[u].save); }
+    }
+    if (!curAcctUser) {
+      const raw = JSON.parse(localStorage.getItem(SAVE_KEY) || 'null');
+      if (raw) SAVE = mergeSave(raw);
+    }
+  } catch (e) {}
+  const ni = document.getElementById('nameIn');
+  if (ni) ni.value = SAVE.name;
+  updateAcctLabels();
+}
+function grantXp(amount) {
+  SAVE.xp += amount;
   while (SAVE.xp >= SAVE.lvl * 120) {
     SAVE.xp -= SAVE.lvl * 120;
     SAVE.lvl++;
-    SAVE.credits += 100;
-    say(`LEVEL UP! Lv.${SAVE.lvl} (+$100)`, '#8ce99a', 3.4);
+    SAVE.credits += 150;
+    say(`LEVEL UP! Lv.${SAVE.lvl} (+$150)`, '#ffd166', 3.5);
+    sfx('chime');
   }
 }
-function updateAcctUI() {
+function updateAcctLabels() {
   const el = document.getElementById('introAcct');
-  if (el) el.textContent = activeUser ? `Signed in locally as ${activeUser}` : 'Playing as Guest (Local Save)';
-  const ni = document.getElementById('nameIn');
-  if (ni && !started) ni.value = SAVE.name;
+  if (el) el.textContent = curAcctUser ? `Signed in as ${curAcctUser} (Local Save)` : 'Playing as Guest (Local Save)';
   renderShopAcctBtns();
 }
 function renderShopAcctBtns() {
-  const wrap = document.getElementById('shopAcctBtns');
-  if (!wrap) return;
-  if (activeUser) {
-    wrap.innerHTML = `<button class="btn sm alt" onclick="openAuth('login')">${escHtml(activeUser)}</button><button class="btn sm" onclick="toggleShop()">Close [B]</button>`;
-  } else {
-    wrap.innerHTML = `<button class="btn sm alt" onclick="openAuth('login')">Log In</button><button class="btn sm alt" onclick="openAuth('signup')">Sign Up</button><button class="btn sm" onclick="toggleShop()">Close [B]</button>`;
-  }
+  const el = document.getElementById('shopAcctBtns');
+  if (!el) return;
+  el.innerHTML = curAcctUser
+    ? `<span class="pill" style="color:#8ce99a;border-color:#2b6e3f">${escHtml(curAcctUser)}</span><button class="btn sm alt" onclick="openAuth('login')">Account</button><button class="btn sm" onclick="toggleShop()">Close [B]</button>`
+    : `<button class="btn sm alt" onclick="openAuth('login')">Log In</button><button class="btn sm alt" onclick="openAuth('signup')">Sign Up</button><button class="btn sm" onclick="toggleShop()">Close [B]</button>`;
 }
-function openAuth(mode = 'login') {
-  setAuthMode(mode);
+function openAuth(mode) {
+  setAuthMode(mode || 'login');
   document.getElementById('authMsg').textContent = '';
-  document.getElementById('authLogoutBtn').hidden = !activeUser;
-  document.getElementById('aUser').value = activeUser || '';
-  document.getElementById('aPass').value = '';
+  document.getElementById('authLogoutBtn').hidden = !curAcctUser;
   document.getElementById('authModal').hidden = false;
 }
 function closeAuth() { document.getElementById('authModal').hidden = true; }
 function setAuthMode(mode) {
   authMode = mode;
-  document.getElementById('authTabLogin').className = 'btn sm' + (mode === 'login' ? '' : ' alt');
-  document.getElementById('authTabSignup').className = 'btn sm' + (mode === 'signup' ? '' : ' alt');
-  document.getElementById('authSubmitBtn').textContent = mode === 'login' ? 'Log In' : 'Create Local Account';
-  document.getElementById('authTitle').textContent = activeUser ? `Account: ${activeUser}` : (mode === 'login' ? 'Local Log In' : 'Local Sign Up');
+  document.getElementById('authTitle').textContent = mode === 'signup' ? 'Create Local Account' : 'Log In to Local Account';
+  document.getElementById('authTabLogin').className = 'btn sm ' + (mode === 'login' ? '' : 'alt');
+  document.getElementById('authTabSignup').className = 'btn sm ' + (mode === 'signup' ? '' : 'alt');
+  document.getElementById('authSubmitBtn').textContent = mode === 'signup' ? 'Sign Up' : 'Log In';
+}
+function logoutAccount() {
+  saveData();
+  curAcctUser = null;
+  try { localStorage.removeItem(CUR_ACCT_KEY); } catch (e) {}
+  updateAcctLabels();
+  closeAuth();
+  say('Logged out (using Guest local save)', '#ffd166', 2.4);
 }
 document.getElementById('authForm').addEventListener('submit', e => {
   e.preventDefault();
   const u = document.getElementById('aUser').value.trim().slice(0, 16);
-  const pw = document.getElementById('aPass').value;
-  const msg = document.getElementById('authMsg');
-  if (u.length < 2) { msg.style.color = '#ff6b6b'; msg.textContent = 'Username needs at least 2 characters.'; return; }
-  if (pw.length < 4) { msg.style.color = '#ff6b6b'; msg.textContent = 'Password needs at least 4 characters.'; return; }
-  const key = u.toLowerCase();
-  const accts = loadAccts();
-  const passHash = simpleHash('pha_' + key + '_' + pw);
+  const p = document.getElementById('aPass').value;
+  const msgEl = document.getElementById('authMsg');
+  if (u.length < 2) { msgEl.style.color = '#ff758f'; msgEl.textContent = 'Username must be at least 2 characters.'; return; }
+  if (p.length < 4) { msgEl.style.color = '#ff758f'; msgEl.textContent = 'Password must be at least 4 characters.'; return; }
+  const keyU = u.toLowerCase();
+  const accts = readAccts();
   if (authMode === 'signup') {
-    if (accts[key]) { msg.style.color = '#ff6b6b'; msg.textContent = 'That username already exists locally.'; return; }
+    if (accts[keyU]) { msgEl.style.color = '#ff758f'; msgEl.textContent = 'Username already exists locally.'; return; }
     SAVE.name = u;
-    accts[key] = { name: u, hash: passHash, save: SAVE };
-    saveAccts(accts);
-    activeUser = key;
-    localStorage.setItem(ACTIVE_ACCT_KEY, key);
-    if (me) me.name = u;
-    saveData(); updateAcctUI();
-    msg.style.color = '#8ce99a'; msg.textContent = 'Local account created & progress saved!';
-    setTimeout(closeAuth, 700);
+    accts[keyU] = { display: u, pass: hashPass(keyU, p), save: SAVE };
+    writeAccts(accts);
+    curAcctUser = keyU;
+    try { localStorage.setItem(CUR_ACCT_KEY, curAcctUser); } catch (e2) {}
+    saveData();
+    if (me) me.name = SAVE.name;
+    document.getElementById('nameIn').value = SAVE.name;
+    updateAcctLabels();
+    msgEl.style.color = '#8ce99a'; msgEl.textContent = 'Account created & progress saved!';
+    setTimeout(closeAuth, 600);
   } else {
-    if (!accts[key] || accts[key].hash !== passHash) { msg.style.color = '#ff6b6b'; msg.textContent = 'Invalid local username or password.'; return; }
-    activeUser = key;
-    localStorage.setItem(ACTIVE_ACCT_KEY, key);
-    SAVE = sanitizeSave(accts[key].save);
+    const rec = accts[keyU];
+    if (!rec || rec.pass !== hashPass(keyU, p)) { msgEl.style.color = '#ff758f'; msgEl.textContent = 'Invalid username or password.'; return; }
+    curAcctUser = keyU;
+    SAVE = mergeSave(rec.save);
+    try { localStorage.setItem(CUR_ACCT_KEY, curAcctUser); } catch (e2) {}
+    saveData();
     if (me) {
-      me.name = SAVE.name; me.gun = SAVE.eqGun; me.paint = SAVE.eqPaint;
+      me.name = SAVE.name; me.gun = SAVE.eqGun; me.sec = SAVE.eqSec; me.paint = SAVE.eqPaint;
       me.ammo = [gunById(me.gun).mag, gunById(me.sec).mag];
     }
-    updateAcctUI();
+    document.getElementById('nameIn').value = SAVE.name;
+    updateAcctLabels();
     if (shopOpen) renderShop();
-    msg.style.color = '#8ce99a'; msg.textContent = 'Logged in! Local save loaded.';
-    setTimeout(closeAuth, 650);
+    msgEl.style.color = '#8ce99a'; msgEl.textContent = 'Logged in & loaded save!';
+    setTimeout(closeAuth, 600);
   }
 });
-function logoutAccount() {
-  activeUser = null;
-  try { localStorage.removeItem(ACTIVE_ACCT_KEY); } catch (e) {}
-  updateAcctUI();
-  closeAuth();
-  say('Logged out (continuing locally)', '#ffd166', 2.4);
+
+// ============================================================================
+// AUDIO (Procedural Web Audio — Zero External Audio Files)
+// ============================================================================
+let audioCtx = null;
+function initAudio() {
+  try {
+    if (!audioCtx) audioCtx = new (window.AudioContext || window.webkitAudioContext)();
+    if (audioCtx.state === 'suspended') audioCtx.resume();
+  } catch (e) {}
+}
+function sfx(type, pitch = 1) {
+  if (!audioCtx || (SAVE.settings && SAVE.settings.muted)) return;
+  try {
+    const now = audioCtx.currentTime, o = audioCtx.createOscillator(), gn = audioCtx.createGain();
+    o.connect(gn); gn.connect(audioCtx.destination);
+    if (type === 'shoot') {
+      o.type = 'triangle'; o.frequency.setValueAtTime(240 * pitch, now);
+      o.frequency.exponentialRampToValueAtTime(75, now + 0.065);
+      gn.gain.setValueAtTime(0.055, now); gn.gain.exponentialRampToValueAtTime(0.001, now + 0.07);
+      o.start(now); o.stop(now + 0.075);
+    } else if (type === 'hit') {
+      o.type = 'square'; o.frequency.setValueAtTime(720, now);
+      o.frequency.exponentialRampToValueAtTime(980, now + 0.045);
+      gn.gain.setValueAtTime(0.045, now); gn.gain.exponentialRampToValueAtTime(0.001, now + 0.05);
+      o.start(now); o.stop(now + 0.055);
+    } else if (type === 'tag') {
+      o.type = 'triangle'; o.frequency.setValueAtTime(520, now);
+      o.frequency.setValueAtTime(780, now + 0.055);
+      gn.gain.setValueAtTime(0.08, now); gn.gain.exponentialRampToValueAtTime(0.001, now + 0.19);
+      o.start(now); o.stop(now + 0.2);
+    } else if (type === 'boom') {
+      o.type = 'sawtooth'; o.frequency.setValueAtTime(140, now);
+      o.frequency.exponentialRampToValueAtTime(36, now + 0.26);
+      gn.gain.setValueAtTime(0.09, now); gn.gain.exponentialRampToValueAtTime(0.001, now + 0.28);
+      o.start(now); o.stop(now + 0.29);
+    } else if (type === 'chime') {
+      o.type = 'triangle'; o.frequency.setValueAtTime(440, now);
+      o.frequency.setValueAtTime(554, now + 0.08); o.frequency.setValueAtTime(659, now + 0.16);
+      gn.gain.setValueAtTime(0.085, now); gn.gain.exponentialRampToValueAtTime(0.001, now + 0.38);
+      o.start(now); o.stop(now + 0.4);
+    } else if (type === 'laser') {
+      o.type = 'sawtooth'; o.frequency.setValueAtTime(980, now);
+      o.frequency.exponentialRampToValueAtTime(340, now + 0.09);
+      gn.gain.setValueAtTime(0.05, now); gn.gain.exponentialRampToValueAtTime(0.001, now + 0.1);
+      o.start(now); o.stop(now + 0.11);
+    }
+  } catch (e) {}
 }
 
 // ============================================================================
-// PIXEL-ART TEXTURES & PAINT SPLAT CANVAS
+// PIXEL-ART TEXTURES, ROOFS, CARS & CHARACTER SPRITES (From game_2.js)
 // ============================================================================
-const PT = {};
-const sh = (c, a) => {
-  const hex = typeof c === 'string' && /^#[0-9a-fA-F]{6}$/.test(c) ? c : '#888888';
-  return '#' + [1, 3, 5].map(i => Math.max(0, Math.min(255, parseInt(hex.substr(i, 2), 16) + a)).toString(16).padStart(2, '0')).join('');
-};
+const sh = (c, a) => '#' + [1, 3, 5].map(i => Math.max(0, Math.min(255, parseInt(c.substr(i, 2), 16) + a)).toString(16).padStart(2, '0')).join('');
 const nz = (x, c, n) => {
   for (let i = 0; i < n; i++) {
     x.fillStyle = sh(c, Math.floor(R(-16, 16)));
@@ -831,85 +724,13 @@ const nz = (x, c, n) => {
   }
 };
 function tile(fn) {
-  const c = document.createElement('canvas');
-  c.width = c.height = 16;
-  fn(c.getContext('2d'));
-  const d = document.createElement('canvas');
-  d.width = d.height = 32;
-  const y = d.getContext('2d');
-  y.imageSmoothingEnabled = false;
-  y.drawImage(c, 0, 0, 32, 32);
+  const c = document.createElement('canvas'); c.width = c.height = 16; fn(c.getContext('2d'));
+  const d = document.createElement('canvas'); d.width = d.height = 32;
+  const y = d.getContext('2d'); y.imageSmoothingEnabled = false; y.drawImage(c, 0, 0, 32, 32);
   return g.createPattern(d, 'repeat');
 }
-const base = (c, f) => tile(x => {
-  x.fillStyle = c;
-  x.fillRect(0, 0, 16, 16);
-  if (f) f(x);
-  nz(x, c, 22);
-});
-const roofP = {};
-const roof = c => roofP[c] || (roofP[c] = base(c, x => {
-  x.fillStyle = sh(c, 28);
-  x.fillRect(0, 0, 8, 1); x.fillRect(0, 0, 1, 8);
-  x.fillRect(8, 8, 8, 1); x.fillRect(8, 8, 1, 8);
-  x.fillStyle = sh(c, -30);
-  x.fillRect(0, 7, 8, 1); x.fillRect(7, 0, 1, 8);
-  x.fillRect(8, 15, 8, 1); x.fillRect(15, 8, 1, 8);
-}));
-const carC = {};
-function carSpr(col) {
-  const keyCol = typeof col === 'string' && /^#[0-9a-fA-F]{6}$/.test(col) ? col : '#c1121f';
-  return carC[keyCol] || (carC[keyCol] = (() => {
-    const c = document.createElement('canvas');
-    c.width = 22; c.height = 12;
-    const x = c.getContext('2d');
-    const p = (f, a, b, w, h) => { x.fillStyle = f; x.fillRect(a, b, w, h); };
-    p('#111', 1, 0, 20, 12); p(keyCol, 2, 1, 18, 10);
-    p(sh(keyCol, 30), 15, 2, 4, 8); p(sh(keyCol, -40), 4, 2, 9, 8);
-    p('#9fd3e6', 13, 2, 2, 8); p('#7fb0c4', 3, 2, 1, 8);
-    p('#ffe36e', 20, 2, 2, 2); p('#ffe36e', 20, 8, 2, 2);
-    p('#c1121f', 0, 2, 1, 2); p('#c1121f', 0, 8, 1, 2);
-    p('#000', 4, 0, 4, 1); p('#000', 4, 11, 4, 1);
-    p('#000', 14, 0, 4, 1); p('#000', 14, 11, 4, 1);
-    return c;
-  })());
-}
-function pp(o, fr) {
-  const c = document.createElement('canvas');
-  c.width = 18; c.height = 14;
-  const x = c.getContext('2d');
-  const p = (f, a, b, w, h) => { x.fillStyle = f; x.fillRect(a, b, w, h); };
-  const s = [0, 1, 0, -1][fr], sk = o.sk, k = (col, a) => sh(col, a);
-  p('#000', 2 + s, 0, 7, 4); p('#111', 3 + s, 1, 5, 2);
-  p('#000', 2 - s, 10, 7, 4); p('#111', 3 - s, 11, 5, 2);
-  p(o.pt, 3 + s, 2, 6, 3); p(o.pt, 3 - s, 9, 6, 3);
-  p('#000', 3, 2, 9, 10); p(o.sh, 4, 3, 7, 8);
-  p(k(o.sh, 28), 4, 3, 7, 2); p(k(o.sh, -34), 4, 9, 7, 2);
-  p(o.bl || '#3b2a1a', 4, 6, 1, 2);
-  p('#000', 10, 3, 6, 3); p(sk, 11, 4, 4, 1);
-  p('#000', 10, 8, 6, 3); p(sk, 11, 9, 4, 1);
-  if (o.tat) { p('#2b3a67', 12, 4, 1, 1); p('#2b3a67', 13, 9, 1, 1); }
-  p('#000', 5, 4, 7, 6); p(sk, 6, 5, 5, 4); p(k(sk, -30), 11, 6, 1, 2);
-  p(o.hr, 5, 4, 5, 6);
-  if (o.hat) { p(o.hat, 5, 4, 6, 6); p(k(o.hat, -35), 11, 5, 2, 4); }
-  if (o.ac) p(o.ac, 5, 4, 2, 6);
-  if (o.gl) p('#111', 11, 5, 1, 4);
-  return c;
-}
-const PS = o => [0, 1, 2, 3].map(f => pp(o, f));
-const pSprC = {};
-function getPlayerSpr(p, tc) {
-  const ptCol = MODES[curModeIdx].team ? (p.team === 1 ? '#3b1e24' : '#1d3557') : '#2d4a7a';
-  const skCol = p.sk || '#f1c27d';
-  const hrCol = p.hr || '#2f241c';
-  const hatCol = p.hat || 0;
-  const gl = p.gl ? 1 : 0;
-  const k = `${tc}|${ptCol}|${skCol}|${hrCol}|${hatCol}|${gl}`;
-  if (!pSprC[k]) {
-    pSprC[k] = PS({ sh: tc, pt: ptCol, sk: skCol, hr: hrCol, hat: hatCol, gl, bl: '#d4af37' });
-  }
-  return pSprC[k];
-}
+const base = (c, f) => tile(x => { x.fillStyle = c; x.fillRect(0, 0, 16, 16); if (f) f(x); nz(x, c, 22); });
+const PT = {}, roofP = {}, carC = {}, sprCache = {};
 function initPatterns() {
   PT.road = base('#4b4a68');
   PT.sand = base('#caa86b');
@@ -919,134 +740,243 @@ function initPatterns() {
     x.fillRect(0, 0, 16, 1); x.fillRect(0, 0, 1, 16);
     x.fillRect(0, 8, 16, 1); x.fillRect(8, 0, 1, 16);
   });
-  PT.conc = base('#5c6470', x => {
-    x.fillStyle = '#4d5460';
+  PT.conc = base('#6f6f78', x => {
+    x.fillStyle = '#5a5a63';
     x.fillRect(0, 0, 16, 1); x.fillRect(0, 0, 1, 16);
-    x.fillRect(0, 8, 16, 1); x.fillRect(8, 0, 1, 16);
   });
   PT.water = base('#2b6cb0', x => {
     x.fillStyle = '#4aa3df';
-    x.fillRect(0, 3, 8, 2);
-    x.fillRect(8, 11, 8, 2);
+    x.fillRect(2, 4, 6, 1); x.fillRect(9, 11, 5, 1);
   });
-  PT.slateRoof = roof('#4a5568');
 }
-
-const splatCv = document.createElement('canvas');
-splatCv.width = 600; splatCv.height = 600;
-const sg = splatCv.getContext('2d');
-let turfGrid = new Uint8Array(GW * GH);
-
-function clearPaint() {
-  sg.clearRect(0, 0, splatCv.width, splatCv.height);
-  turfGrid.fill(0);
+const roof = c => roofP[c] || (roofP[c] = base(c, x => {
+  x.fillStyle = sh(c, 28);
+  x.fillRect(0, 0, 8, 1); x.fillRect(0, 0, 1, 8); x.fillRect(8, 8, 8, 1); x.fillRect(8, 8, 1, 8);
+  x.fillStyle = sh(c, -30);
+  x.fillRect(0, 7, 8, 1); x.fillRect(7, 0, 1, 8); x.fillRect(8, 15, 8, 1); x.fillRect(15, 8, 1, 8);
+}));
+function pp(o, fr) {
+  const c = document.createElement('canvas'); c.width = 18; c.height = 14;
+  const x = c.getContext('2d'), p = (f, a, b, w, h) => { x.fillStyle = f; x.fillRect(a, b, w, h); };
+  const s = [0, 1, 0, -1][fr], sk = o.sk, k = (col, a) => sh(col, a);
+  p('#000', 2 + s, 0, 7, 4); p('#111', 3 + s, 1, 5, 2); p('#000', 2 - s, 10, 7, 4); p('#111', 3 - s, 11, 5, 2);
+  p(o.pt, 3 + s, 2, 6, 3); p(o.pt, 3 - s, 9, 6, 3);
+  p('#000', 3, 2, 9, 10); p(o.sh, 4, 3, 7, 8); p(k(o.sh, 28), 4, 3, 7, 2); p(k(o.sh, -34), 4, 9, 7, 2);
+  p(o.bl || '#3b2a1a', 4, 6, 1, 2);
+  p('#000', 10, 3, 6, 3); p(sk, 11, 4, 4, 1); p('#000', 10, 8, 6, 3); p(sk, 11, 9, 4, 1);
+  p('#000', 5, 4, 7, 6); p(sk, 6, 5, 5, 4); p(k(sk, -30), 11, 6, 1, 2); p(o.hr, 5, 4, 5, 6);
+  if (o.hat) { p(o.hat, 5, 4, 6, 6); p(k(o.hat, -35), 11, 5, 2, 4); }
+  if (o.gl) p('#111', 11, 5, 1, 4);
+  return c;
 }
-function splat(x, y, rad, col, team = 0, trackTurf = false) {
-  const sx = splatCv.width / AW, sy = splatCv.height / AH;
-  sg.save();
-  sg.fillStyle = col;
-  sg.globalAlpha = 0.72;
-  sg.beginPath(); sg.arc(x * sx, y * sy, Math.max(2, rad * sx * 0.7), 0, TAU); sg.fill();
-  for (let i = 0; i < 4; i++) {
-    const a = R(0, TAU), d = R(rad * 0.4, rad * 0.95);
-    sg.beginPath(); sg.arc((x + Math.cos(a) * d) * sx, (y + Math.sin(a) * d) * sy, Math.max(1.2, R(2, rad * 0.25) * sx), 0, TAU); sg.fill();
+const PS = o => [0, 1, 2, 3].map(f => pp(o, f));
+const SK_LIST = ['#f1c27d', '#e0ac69', '#c68642', '#8d5524'];
+const HR_LIST = ['#111111', '#3b2a1a', '#a33a1a', '#c9a227', '#777777'];
+function getPlayerSpr(p, tc) {
+  const keyS = `${tc}|${p.sk}|${p.hr}|${p.gl ? 1 : 0}|${p.hat ? 1 : 0}`;
+  if (!sprCache[keyS]) {
+    sprCache[keyS] = PS({
+      sh: tc, pt: '#222630', sk: p.sk || '#e0ac69', hr: p.hr || '#222222',
+      hat: p.hat ? sh(tc, -28) : 0, gl: p.gl, bl: '#d4af37'
+    });
   }
-  sg.restore();
-  if (trackTurf && team) {
-    const rCells = Math.ceil(rad / CELL_G);
-    const gx0 = Math.floor(x / CELL_G), gy0 = Math.floor(y / CELL_G);
-    for (let gy = Math.max(0, gy0 - rCells); gy <= Math.min(GH - 1, gy0 + rCells); gy++) {
-      for (let gx = Math.max(0, gx0 - rCells); gx <= Math.min(GW - 1, gx0 + rCells); gx++) {
-        if ((gx - gx0) ** 2 + (gy - gy0) ** 2 <= rCells ** 2) turfGrid[gy * GW + gx] = team;
-      }
+  return sprCache[keyS];
+}
+function carSpr(col) {
+  return carC[col] || (carC[col] = (() => {
+    const c = document.createElement('canvas'); c.width = 22; c.height = 12;
+    const x = c.getContext('2d'), p = (f, a, b, w, h) => { x.fillStyle = f; x.fillRect(a, b, w, h); };
+    p('#111', 1, 0, 20, 12); p(col, 2, 1, 18, 10); p(sh(col, 30), 15, 2, 4, 8); p(sh(col, -40), 4, 2, 9, 8);
+    p('#9fd3e6', 13, 2, 2, 8); p('#7fb0c4', 3, 2, 1, 8);
+    p('#ffe36e', 20, 2, 2, 2); p('#ffe36e', 20, 8, 2, 2);
+    p('#c1121f', 0, 2, 1, 2); p('#c1121f', 0, 8, 1, 2);
+    p('#000', 4, 0, 4, 1); p('#000', 4, 11, 4, 1); p('#000', 14, 0, 4, 1); p('#000', 14, 11, 4, 1);
+    return c;
+  })());
+}
+
+// ============================================================================
+// MAP GEOMETRY BUILDER (All 6 Square 2400×2400 Maps)
+// ============================================================================
+function loadMap(idx) {
+  curMapIdx = ((idx % MAPS.length) + MAPS.length) % MAPS.length;
+  splatCtx.clearRect(0, 0, SPLAT_S, SPLAT_S);
+  turfGrid.fill(0);
+  bul = []; beams = []; shockwaves = []; parts = []; tags = []; turrets = []; airDrops = [];
+  const id = MAPS[curMapIdx].id;
+  const obs = [], cars = [], trees = [], walkRects = [], grassRects = [], water = [];
+  let roadStrip = null;
+
+  if (id === 'field') {
+    // Completely open field — zero blocking structures!
+  } else if (id === 'arena') {
+    // Symmetrical Arena with 7 clean cover walls
+    obs.push(
+      { x: 1110, y: 1150, w: 180, h: 100, c: '#5c677d', f: 1 },
+      { x: 640, y: 660, w: 70, h: 240, c: '#4a5568', f: 1 },
+      { x: 1690, y: 660, w: 70, h: 240, c: '#4a5568', f: 1 },
+      { x: 640, y: 1500, w: 70, h: 240, c: '#4a5568', f: 1 },
+      { x: 1690, y: 1500, w: 70, h: 240, c: '#4a5568', f: 1 },
+      { x: 1080, y: 420, w: 240, h: 58, c: '#6c757d', f: 1 },
+      { x: 1080, y: 1922, w: 240, h: 58, c: '#6c757d', f: 1 }
+    );
+  } else if (id === 'solis') {
+    grassRects.push([180, 120, 420, 320], [1800, 1960, 420, 320], [920, 960, 560, 480]);
+    walkRects.push([880, 920, 640, 560]);
+    obs.push(
+      { x: 1060, y: 1070, w: 280, h: 260, c: '#4a5568', k: 'tower', f: 5, heli: 1 },
+      { x: 680, y: 620, w: 180, h: 130, c: '#7a5c58', k: 'house', f: 2 },
+      { x: 1540, y: 620, w: 180, h: 130, c: '#8d6e63', k: 'house', f: 2 },
+      { x: 680, y: 1650, w: 180, h: 130, c: '#9c6644', k: 'shop', f: 2 },
+      { x: 1540, y: 1650, w: 180, h: 130, c: '#5e6472', k: 'shop', f: 2 },
+      { x: 610, y: 1120, w: 80, h: 160, c: '#495057', f: 1 },
+      { x: 1710, y: 1120, w: 80, h: 160, c: '#495057', f: 1 },
+      { x: 1100, y: 400, w: 200, h: 120, c: '#3d5a80', k: 'tower', f: 3 },
+      { x: 1100, y: 1880, w: 200, h: 120, c: '#2f4858', k: 'tower', f: 3 }
+    );
+    cars.push(
+      { x: 420, y: 840, a: 0, col: '#c1121f' },
+      { x: 1980, y: 1560, a: Math.PI, col: '#457b9d' },
+      { x: 960, y: 740, a: Math.PI / 2, col: '#e9c46a' },
+      { x: 1440, y: 1660, a: -Math.PI / 2, col: '#2a9d8f' }
+    );
+    for (let k = 0; k < 14; k++) {
+      trees.push([220 + rs(k, 1, 3) * 320, 150 + rs(k, 2, 4) * 240, 14 + rs(k, 3, 5) * 6]);
+      trees.push([1840 + rs(k, 4, 6) * 320, 2000 + rs(k, 5, 7) * 240, 14 + rs(k, 6, 8) * 6]);
+    }
+  } else if (id === 'docks') {
+    water.push({ x: 920, y: 0, w: 560, h: 170 }, { x: 920, y: AH - 170, w: 560, h: 170 });
+    obs.push(
+      { x: 920, y: 0, w: 560, h: 170, k: 'water' },
+      { x: 920, y: AH - 170, w: 560, h: 170, k: 'water' },
+      { x: 520, y: 460, w: 220, h: 120, c: '#3d5a80', k: 'tower', f: 2 },
+      { x: 1660, y: 460, w: 220, h: 120, c: '#4a5568', k: 'tower', f: 2 },
+      { x: 520, y: 1820, w: 220, h: 120, c: '#5c677d', k: 'tower', f: 2 },
+      { x: 1660, y: 1820, w: 220, h: 120, c: '#2f4858', k: 'tower', f: 2 },
+      { x: 860, y: 980, w: 120, h: 440, c: '#6c757d', f: 1 },
+      { x: 1420, y: 980, w: 120, h: 440, c: '#6c757d', f: 1 },
+      { x: 1120, y: 760, w: 160, h: 90, c: '#c1121f', f: 1 },
+      { x: 1120, y: 1550, w: 160, h: 90, c: '#2a9d8f', f: 1 }
+    );
+    cars.push({ x: 430, y: 1180, a: 0, col: '#e76f51' }, { x: 1970, y: 1220, a: Math.PI, col: '#8d99ae' });
+  } else if (id === 'depot') {
+    roadStrip = { x: 0, y: 1100, w: AW, h: 200 };
+    obs.push(
+      { x: 640, y: 520, w: 240, h: 160, c: '#9c6644', k: 'shop', f: 2 },
+      { x: 1520, y: 520, w: 240, h: 160, c: '#7f5539', k: 'house', f: 2 },
+      { x: 640, y: 1720, w: 240, h: 160, c: '#a68a64', k: 'house', f: 2 },
+      { x: 1520, y: 1720, w: 240, h: 160, c: '#9c6644', k: 'shop', f: 2 },
+      { x: 1090, y: 1020, w: 220, h: 360, c: '#5c677d', k: 'tower', f: 4, heli: 1 },
+      { x: 480, y: 1140, w: 68, h: 120, c: '#6d597a', f: 1 },
+      { x: 1852, y: 1140, w: 68, h: 120, c: '#6d597a', f: 1 }
+    );
+    cars.push({ x: 1190, y: 720, a: 0, col: '#f4f1de' }, { x: 1210, y: 1640, a: Math.PI, col: '#e9c46a' });
+  } else {
+    // Plaza Mall
+    grassRects.push([840, 840, 720, 720]);
+    obs.push(
+      { x: 1110, y: 1110, w: 180, h: 180, k: 'water' },
+      { x: 560, y: 500, w: 300, h: 150, c: '#b5838d', k: 'shop', f: 2 },
+      { x: 1540, y: 500, w: 300, h: 150, c: '#6d6875', k: 'shop', f: 2 },
+      { x: 560, y: 1750, w: 300, h: 150, c: '#5e6472', k: 'shop', f: 2 },
+      { x: 1540, y: 1750, w: 300, h: 150, c: '#8d99ae', k: 'shop', f: 2 },
+      { x: 560, y: 1080, w: 110, h: 240, c: '#4a5568', k: 'tower', f: 3 },
+      { x: 1730, y: 1080, w: 110, h: 240, c: '#4a5568', k: 'tower', f: 3 }
+    );
+    cars.push(
+      { x: 400, y: 760, a: Math.PI / 2, col: '#c1121f' },
+      { x: 2000, y: 1620, a: -Math.PI / 2, col: '#3a86ff' }
+    );
+    for (let k = 0; k < 12; k++) {
+      const ang = (k / 12) * TAU;
+      trees.push([1200 + Math.cos(ang) * 320, 1200 + Math.sin(ang) * 320, 15]);
     }
   }
-}
-function calcTurf() {
-  let r = 0, b = 0, tot = GW * GH;
-  for (let i = 0; i < tot; i++) { if (turfGrid[i] === 1) r++; else if (turfGrid[i] === 2) b++; }
-  return { r: Math.round(r / tot * 100), b: Math.round(b / tot * 100) };
+  curGeo = { obs, cars, trees, roadStrip, walkRects, grassRects, water };
+  spawnPowerups();
 }
 
-// ============================================================================
-// GAME STATE
-// ============================================================================
-let started = false, shopOpen = false, shopTab = 'guns', tabOpen = false, tagCollapsed = false;
-let curMapIdx = 0, curModeIdx = 0, curGeo = null, solidRects = [];
-let phase = 'lobby', phaseT = 30, teamScore = { 1: 0, 2: 0 };
-let DT = 0.016, T0 = 0, Z = 1.5, shake = 0, hurtT = 0, hitMarkT = 0, radarT = 0, nukeFlash = 0;
-let mx = window.innerWidth / 2, my = window.innerHeight / 2, mouseDown = false, activeAimPtr = null;
-const tapAim = { wx: AW / 2, wy: AH / 2, t: 0, rippleT: 0, hasPoint: false };
+function spawnPowerups() {
+  const spots = [
+    { x: AW / 2, y: 310, kind: 'speed' },
+    { x: AW / 2, y: AH - 310, kind: 'rapid' },
+    { x: 760, y: AH / 2, kind: 'shield' },
+    { x: AW - 760, y: AH / 2, kind: 'shield' }
+  ];
+  powerups = spots.map((s, i) => ({
+    id: i, x: s.x, y: s.y, kind: s.kind, active: 1, cd: 0
+  })).filter(p => !pointInObs(p.x, p.y, false));
+}
 
-const cam = { x: AW / 2, y: AH / 2 };
-const key = {};
-let msgs = [], feed = [], bul = [], parts = [], tags = [], turrets = [], airDrops = [], floatTxt = [];
-let beams = [], shockwaves = [], powerups = [];
-let players = [], me = null;
-let myId = 'p_' + Math.random().toString(36).slice(2, 9);
-let mapChoices = [0, 1, 2, 3, 4, 5], modeChoices = [0, 1, 2, 3], votes = { maps: {}, modes: {} }, myMapVote = -1, myModeVote = -1;
-let rollingCrate = false, lastCrateMsg = 'Spin a paint case to unlock rare weapon paints!', roundEndT = 0;
-let assistTarget = null;
-let adsLoaded = false;
-let chatOpen = false, lastChatSent = 0;
-let multiTagCount = 0, multiTagT = 0;
-let touchFiring = false, lastInputMode = 'mouse';
-let gunCat = 'All', gunOwnedOnly = false, gunQuery = '';
-let turretSeq = 1;
+function pickSpawn(team) {
+  for (let k = 0; k < 20; k++) {
+    let x, y;
+    if (MODES[curModeIdx].team) {
+      x = team === 1 ? R(85, 220) : R(AW - 220, AW - 85);
+      y = R(260, AH - 260);
+    } else {
+      x = R(180, AW - 180); y = R(180, AH - 180);
+    }
+    if (!pointInObs(x, y, false)) return { x, y };
+  }
+  return { x: team === 1 ? 140 : AW - 140, y: AH / 2 };
+}
 
-// Secret Arrow Cheat Code: Left Up Left Right Down Right Left -> Gamma Lazer
-const CHEAT_SEQ = ['ArrowLeft', 'ArrowUp', 'ArrowLeft', 'ArrowRight', 'ArrowDown', 'ArrowRight', 'ArrowLeft'];
-let cheatBuf = [];
-
-// Arena Power-Up Spawns
-const POWERUP_META = {
-  speed: { n: 'SPEED', col: '#4cc9f0', sym: '⚡' },
-  shield: { n: '+40 SHIELD', col: '#72efdd', sym: '🛡' },
-  rapid: { n: 'RAPID FIRE', col: '#ff9f1c', sym: '🔥' }
-};
-const POWERUP_SPOTS = [
-  { x: 1200, y: 340, kind: 'rapid' },
-  { x: 1200, y: 2060, kind: 'rapid' },
-  { x: 580, y: 1200, kind: 'speed' },
-  { x: 1820, y: 1200, kind: 'speed' },
-  { x: 1200, y: 1200, kind: 'shield' }
-];
+function mkPlayer(o) {
+  const sp = pickSpawn(o.team || 1);
+  const w1 = o.gun || 'starter', w2 = o.sec || 'sidearm';
+  return {
+    id: o.id, name: String(o.name || 'Player').slice(0, 16), isRemote: !!o.isRemote,
+    team: o.team || 1, x: sp.x, y: sp.y, tx: sp.x, ty: sp.y, a: o.team === 1 ? 0 : Math.PI, ta: o.team === 1 ? 0 : Math.PI,
+    hp: 100, shield: 0, dead: 0, inv: 0.5, regenDelay: 0,
+    gun: w1, sec: w2, slot: 0, ammo: [gunById(w1).mag, gunById(w2).mag], rlT: 0, cd: 0, spinT: 0,
+    burstLeft: 0, burstT: 0, burstSeed: 1,
+    burnT: 0, burnTick: 0, burnBy: null,
+    dashT: 0, dashVx: 0, dashVy: 0, dashCd: 0, grenCd: 0,
+    flashT: 0, speedBoostT: 0, rapidT: 0,
+    paint: o.paint || 'team',
+    tags: 0, deaths: 0, score: 0, streak: 0, cumTags: 0,
+    tagsReady: { radar: 0, turret: 0, air: 0, nuke: 0 },
+    sk: o.sk || pick(SK_LIST), hr: o.hr || pick(HR_LIST), gl: o.gl !== undefined ? o.gl : Math.random() < 0.25, hat: o.hat !== undefined ? o.hat : Math.random() < 0.35,
+    lastSeen: performance.now()
+  };
+}
+function resetPlayerForRound(p) {
+  const sp = pickSpawn(p.team);
+  p.x = p.tx = sp.x; p.y = p.ty = sp.y;
+  p.hp = 100; p.shield = 0; p.dead = 0; p.inv = 0.5; p.regenDelay = 0;
+  p.ammo = [gunById(p.gun).mag, gunById(p.sec).mag]; p.rlT = 0;
+  p.tags = 0; p.deaths = 0; p.score = 0; p.streak = 0; p.cumTags = 0;
+  p.tagsReady = { radar: 0, turret: 0, air: 0, nuke: 0 };
+  p.burnT = 0; p.speedBoostT = 0; p.rapidT = 0; p.grenCd = 0;
+  p.burstLeft = 0;
+}
 
 // ============================================================================
-// COLLISION, GEOMETRY & EFFECTS
+// COLLISION, LOS, AIMING & COMBAT
 // ============================================================================
-function pointInObs(x, y, forBullet = false) {
-  if (x < 8 || y < 8 || x > AW - 8 || y > AH - 8) return true;
-  for (const r of solidRects) {
-    if (forBullet && r.low) continue;
-    if (x >= r.x && x <= r.x + r.w && y >= r.y && y <= r.y + r.h) return true;
+function hitObs(o, r) {
+  for (const b of curGeo.obs) {
+    const nx = cl(o.x, b.x, b.x + b.w), ny = cl(o.y, b.y, b.y + b.h);
+    let dx = o.x - nx, dy = o.y - ny, d = Math.hypot(dx, dy);
+    if (d < r) {
+      if (d < 0.01) { dx = 1; dy = 0; d = 1; }
+      o.x = nx + (dx / d) * r; o.y = ny + (dy / d) * r;
+    }
+  }
+  o.x = cl(o.x, r + 8, AW - r - 8);
+  o.y = cl(o.y, r + 8, AH - r - 8);
+}
+function pointInObs(x, y, stopBullet) {
+  if (x < 6 || x > AW - 6 || y < 6 || y > AH - 6) return true;
+  for (const b of curGeo.obs) {
+    if (stopBullet && b.k === 'water') continue;
+    if (x >= b.x && x <= b.x + b.w && y >= b.y && y <= b.y + b.h) return true;
   }
   return false;
 }
-function hitObs(p, rad = 11) {
-  p.x = cl(p.x, rad, AW - rad);
-  p.y = cl(p.y, rad, AH - rad);
-  for (const r of solidRects) {
-    const cx = cl(p.x, r.x, r.x + r.w), cy = cl(p.y, r.y, r.y + r.h);
-    const dx = p.x - cx, dy = p.y - cy, d2 = dx * dx + dy * dy;
-    if (d2 < rad * rad) {
-      const d = Math.sqrt(d2);
-      if (d > 0.001) {
-        const push = rad - d;
-        p.x += (dx / d) * push; p.y += (dy / d) * push;
-      } else {
-        const left = p.x - r.x, right = r.x + r.w - p.x, top = p.y - r.y, bot = r.y + r.h - p.y;
-        const m = Math.min(left, right, top, bot);
-        if (m === left) p.x = r.x - rad;
-        else if (m === right) p.x = r.x + r.w + rad;
-        else if (m === top) p.y = r.y - rad;
-        else p.y = r.y + r.h + rad;
-      }
-    }
-  }
-}
 function los(a, b) {
-  const dist = D(a, b), steps = Math.max(2, Math.ceil(dist / 22));
+  const steps = Math.ceil(D(a, b) / 28);
   for (let i = 1; i < steps; i++) {
     const t = i / steps;
     if (pointInObs(a.x + (b.x - a.x) * t, a.y + (b.y - a.y) * t, true)) return false;
@@ -1056,540 +986,542 @@ function los(a, b) {
 function screenToWorld(sx, sy) {
   return { x: (sx - cv.width / 2) / Z + cam.x, y: (sy - cv.height / 2) / Z + cam.y };
 }
-function say(txt, col = '#ffd166', dur = 2.6) {
-  msgs.unshift({ txt, col, t: dur });
-  if (msgs.length > 3) msgs.pop();
-}
-function spawnPowerups() {
-  powerups = POWERUP_SPOTS.map((s, idx) => {
-    const p = { x: s.x, y: s.y };
-    if (pointInObs(p.x, p.y, false)) {
-      const offs = [[0, -240], [0, 240], [-240, 0], [240, 0], [0, -340]];
-      for (const [ox, oy] of offs) {
-        if (!pointInObs(s.x + ox, s.y + oy, false)) { p.x = s.x + ox; p.y = s.y + oy; break; }
-      }
-      hitObs(p, 26);
-    }
-    return { id: 'pup_' + idx, x: p.x, y: p.y, kind: s.kind, active: 1, cd: 0 };
-  });
-}
-function paintBurst(x, y, rad, col, team = 0, droplets = 8, ring = true) {
-  splat(x, y, rad, col, team, phase === 'match' && MODES[curModeIdx].id === 'TURF');
-  if (ring) shockwaves.push({ x, y, r: 4, maxR: Math.max(18, rad * 1.15), col, t: 0.22, maxT: 0.22 });
-  for (let i = 0; i < droplets; i++) {
-    const a = R(0, TAU), sp = R(45, rad * 4 + 90);
-    parts.push({ x, y, vx: Math.cos(a) * sp, vy: Math.sin(a) * sp, t: R(0.18, 0.42), col, sz: R(2.5, 5.5) });
-  }
-}
-function distToSeg(px, py, x1, y1, x2, y2) {
-  const dx = x2 - x1, dy = y2 - y1, len2 = dx * dx + dy * dy;
-  if (len2 < 0.0001) return Math.hypot(px - x1, py - y1);
-  const t = cl(((px - x1) * dx + (py - y1) * dy) / len2, 0, 1);
-  return Math.hypot(px - (x1 + t * dx), py - (y1 + t * dy));
-}
-function pushChatMsg(name, text, col = '#fff', isSys = false) {
-  const box = document.getElementById('chatBox'), wrap = document.getElementById('chatMsgs');
-  if (!box || !wrap) return;
-  box.hidden = false;
-  const row = document.createElement('div');
-  row.className = 'chatRow' + (isSys ? ' sys' : '');
-  if (isSys) { row.style.color = col; row.textContent = text; }
-  else {
-    const b = document.createElement('b'); b.style.color = col; b.textContent = name + ': ';
-    row.appendChild(b); row.appendChild(document.createTextNode(text));
-  }
-  wrap.appendChild(row);
-  // Strictly delete older messages immediately from the DOM (never hidden)
-  while (wrap.children.length > 8) wrap.removeChild(wrap.firstElementChild);
-}
-function openChat() {
-  if (!started) return;
-  const box = document.getElementById('chatBox'), form = document.getElementById('chatForm'), inp = document.getElementById('chatInput');
-  if (!box || !form || !inp) return;
-  box.hidden = false; form.hidden = false; chatOpen = true; mouseDown = false; touchFiring = false;
-  setTimeout(() => inp.focus(), 10);
-}
-function closeChat() {
-  const form = document.getElementById('chatForm'), inp = document.getElementById('chatInput');
-  if (form) form.hidden = true;
-  if (inp) inp.blur();
-  chatOpen = false;
-}
-function setTapFace(wx, wy, ripple = false) {
-  tapAim.wx = wx; tapAim.wy = wy; tapAim.t = 1.6; tapAim.hasPoint = true;
+function setTapFace(wx, wy, ripple) {
+  tapAim.wx = wx; tapAim.wy = wy; tapAim.t = 2.5; tapAim.hasPoint = true;
   if (ripple) tapAim.rippleT = 0.28;
 }
-function loadMap(idx) {
-  curMapIdx = idx % MAPS.length;
-  curGeo = MAPS[curMapIdx].build();
-  solidRects = curGeo.obs.map(o => ({ ...o }));
-  for (const c of curGeo.cars) {
-    const hz = Math.abs(Math.cos(c.a)) > 0.7;
-    solidRects.push({ x: c.x - (hz ? 22 : 12), y: c.y - (hz ? 12 : 22), w: hz ? 44 : 24, h: hz ? 24 : 44, isCar: 1 });
-  }
-  clearPaint();
-  spawnPowerups();
-}
-function pickSpawn(team) {
-  const m = MODES[curModeIdx];
-  for (let tries = 0; tries < 25; tries++) {
-    let x, y;
-    if (m.team && team === 1) { x = R(70, 210); y = R(200, AH - 200); }
-    else if (m.team && team === 2) { x = R(AW - 210, AW - 70); y = R(200, AH - 200); }
-    else { x = R(130, AW - 130); y = R(130, AH - 130); }
-    const p = { x, y };
-    hitObs(p, 16);
-    if (!pointInObs(p.x, p.y, false)) return p;
-  }
-  return { x: AW / 2, y: 150 };
-}
-
-// ============================================================================
-// PLAYERS (Real Players Only — Zero Bots)
-// ============================================================================
-function mkPlayer(opts) {
-  const team = opts.team || 1;
-  const g1 = gunById(opts.gun || 'starter'), g2 = gunById(opts.sec || 'pistol');
-  const sp = pickSpawn(team);
-  return {
-    id: opts.id, name: opts.name || 'Player', isRemote: !!opts.isRemote,
-    team, x: sp.x, y: sp.y, tx: sp.x, ty: sp.y, a: team === 1 ? 0 : Math.PI, ta: 0,
-    hp: 100, shield: 0, dead: 0, inv: 0.5, regenDelay: 0, cd: 0, slot: 0,
-    speedBoostT: 0, rapidT: 0,
-    gun: g1.id, sec: g2.id, paint: opts.paint || 'slate',
-    ammo: [g1.mag, g2.mag], rlT: 0, spinT: 0, flashT: 0,
-    burstLeft: 0, burstT: 0, burstSeed: 0,
-    dashT: 0, dashVx: 0, dashVy: 0, dashCd: 0, grenCd: 0,
-    burnT: 0, burnTick: 0, burnBy: null,
-    tags: 0, deaths: 0, score: 0, streak: 0,
-    tagProgress: { radar: 0, turret: 0, air: 0, nuke: 0 },
-    tagsReady: { radar: 0, turret: 0, air: 0, nuke: 0 },
-    sk: opts.sk || '#f1c27d', hr: opts.hr || '#2f241c', gl: opts.gl || 0, hat: opts.hat || 0,
-    lastSeen: performance.now()
-  };
-}
-const curGun = p => gunById(p.slot === 0 ? p.gun : p.sec);
-const teamColor = p => MODES[curModeIdx].team ? (p.team === 1 ? RED_COL : BLUE_COL) : paintById(p.paint).col;
-const bulletColor = (p, w) => {
-  if (w.beam) return '#39ff14';
-  const pt = paintById(p.paint);
-  if (w.rainbow || pt.rainbow) return `hsl(${(T0 * 320 + Math.random() * 60) % 360},95%,62%)`;
-  return p.paint !== 'slate' ? pt.col : teamColor(p);
-};
-function balanceTeams() {
-  const sorted = [...players].sort((a, b) => a.id.localeCompare(b.id));
-  sorted.forEach((p, i) => { p.team = (i % 2) + 1; });
-}
-function resetPlayerForRound(p) {
-  const sp = pickSpawn(p.team);
-  p.x = p.tx = sp.x; p.y = p.ty = sp.y;
-  p.hp = 100; p.shield = 0; p.speedBoostT = 0; p.rapidT = 0; p.dead = 0; p.inv = 0.5; p.regenDelay = 0; p.rlT = 0; p.burstLeft = 0; p.burnT = 0;
-  p.tags = 0; p.deaths = 0; p.score = 0; p.streak = 0;
-  p.ammo = [gunById(p.gun).mag, gunById(p.sec).mag];
-  p.tagProgress = { radar: 0, turret: 0, air: 0, nuke: 0 };
-  p.tagsReady = { radar: 0, turret: 0, air: 0, nuke: 0 };
-  p.grenCd = 0; p.dashCd = 0;
-}
-
-// ============================================================================
-// AIM ASSIST ENGINE
-// ============================================================================
 function findAimAssistTarget(baseAng) {
   const mode = (SAVE.settings && SAVE.settings.aimAssist) || 'off';
   if (mode === 'off' || !me || me.dead > 0) return null;
-  const w = curGun(me);
-  const maxR = w.arc ? cl(w.v * w.t * 1.05, 340, 560) : 920;
-  const isTouch = touchControlsActive() && lastInputMode === 'touch';
-  let best = null, bestScore = Infinity;
+  const maxCone = mode === 'strong' ? Math.PI : 0.42;
+  const maxDist = mode === 'strong' ? 900 : 720;
+  let best = null, bestScore = 1e9;
   for (const o of players) {
     if (o.id === me.id || o.dead > 0) continue;
     if (MODES[curModeIdx].team && o.team === me.team) continue;
     const d = D(me, o);
-    if (d > maxR) continue;
-    if (!los(me, o)) continue;
-    const ang = Math.atan2(o.y - me.y, o.x - me.x);
-    const diff = Math.abs(angd(baseAng, ang));
-    if (mode === 'soft') {
-      const cone = isTouch ? 0.88 : 0.48;
-      if (diff > cone) continue;
-      const sc = diff * 500 + d;
-      if (sc < bestScore) { bestScore = sc; best = o; }
-    } else if (d < bestScore) {
-      bestScore = d; best = o;
-    }
+    if (d > maxDist || !los(me, o)) continue;
+    const da = Math.abs(angd(baseAng, Math.atan2(o.y - me.y, o.x - me.x)));
+    if (da > maxCone) continue;
+    const sc = mode === 'strong' ? d : (da * 520 + d * 0.35);
+    if (sc < bestScore) { bestScore = sc; best = o; }
   }
   return best;
 }
 
-// ============================================================================
-// LOBBY / ROUND LIFECYCLE
-// ============================================================================
-function rollChoices() {
-  mapChoices = MAPS.map((_, i) => i);
-  modeChoices = [0, 1, 2, 3];
-  votes = { maps: {}, modes: {} }; myMapVote = -1; myModeVote = -1;
-}
-function pickVoteWinner(mapObj, choices, fallback) {
-  const counts = {};
-  for (const c of choices) counts[c] = 0;
-  for (const k of Object.keys(mapObj)) {
-    const v = mapObj[k];
-    if (counts[v] !== undefined) counts[v]++;
+function paintBurst(x, y, rad, col, team, count, withWave) {
+  const sx = x * SPLAT_K, sy = y * SPLAT_K, sr = Math.max(2, rad * SPLAT_K);
+  splatCtx.fillStyle = col;
+  splatCtx.globalAlpha = 0.72;
+  splatCtx.beginPath(); splatCtx.arc(sx, sy, sr, 0, TAU); splatCtx.fill();
+  for (let i = 0; i < 4; i++) {
+    const a = R(0, TAU), dd = R(sr * 0.5, sr * 1.35);
+    splatCtx.beginPath(); splatCtx.arc(sx + Math.cos(a) * dd, sy + Math.sin(a) * dd, R(sr * 0.2, sr * 0.5), 0, TAU); splatCtx.fill();
   }
-  let best = fallback, bestN = -1;
-  for (const c of choices) if (counts[c] > bestN) { bestN = counts[c]; best = c; }
-  return best;
-}
-function startLobby(showEnd = false) {
-  if (showEnd && me) {
-    SAVE.matches++;
-    const win = calcWinner();
-    document.getElementById('reTitle').textContent = win.title;
-    document.getElementById('reSub').textContent = win.sub;
-    document.getElementById('roundEnd').hidden = false;
-    roundEndT = 4.5;
-    if (win.iWon) { SAVE.wins++; SAVE.bWins++; SAVE.credits += 180; grantXp(90); }
-    else { SAVE.credits += 60; grantXp(35); }
-    saveData();
-  }
-  phase = 'lobby'; phaseT = 30;
-  bul = []; beams = []; shockwaves = []; tags = []; turrets = []; airDrops = [];
-  rollChoices();
-  document.getElementById('lobbyBar').hidden = false;
-  renderLobbyBar();
-}
-function calcWinner() {
-  const m = MODES[curModeIdx];
-  if (m.id === 'TURF') {
-    const tf = calcTurf();
-    if (tf.r === tf.b) return { title: 'DRAW!', sub: `Red ${tf.r}% – Blue ${tf.b}%`, iWon: false };
-    const winT = tf.r > tf.b ? 1 : 2;
-    return { title: winT === 1 ? 'RED WINS!' : 'BLUE WINS!', sub: `Red ${tf.r}% – Blue ${tf.b}%`, iWon: me.team === winT };
-  }
-  if (m.team) {
-    if (teamScore[1] === teamScore[2]) return { title: 'DRAW!', sub: `RED ${teamScore[1]} – BLU ${teamScore[2]}`, iWon: false };
-    const winT = teamScore[1] > teamScore[2] ? 1 : 2;
-    return { title: winT === 1 ? 'RED WINS!' : 'BLUE WINS!', sub: `RED ${teamScore[1]} – BLU ${teamScore[2]}`, iWon: me.team === winT };
-  }
-  const top = [...players].sort((a, b) => b.tags - a.tags)[0];
-  return { title: top ? `${top.name.toUpperCase()} WINS!` : 'MATCH OVER', sub: top ? `${top.tags} Tags` : '', iWon: top && top.id === me.id };
-}
-function startMatch(overrideMap = null, overrideMode = null) {
-  const mIdx = overrideMap !== null ? overrideMap : pickVoteWinner(votes.maps, mapChoices, myMapVote >= 0 ? myMapVote : 0);
-  const mdIdx = overrideMode !== null ? overrideMode : pickVoteWinner(votes.modes, modeChoices, myModeVote >= 0 ? myModeVote : 0);
-  curModeIdx = mdIdx % MODES.length;
-  loadMap(mIdx);
-  phase = 'match'; phaseT = MODES[curModeIdx].dur;
-  document.getElementById('lobbyBar').hidden = true;
-  teamScore = { 1: 0, 2: 0 }; radarT = 0; bul = []; beams = []; shockwaves = []; tags = []; turrets = []; airDrops = [];
-  if (players.length >= 2) balanceTeams();
-  for (const p of players) resetPlayerForRound(p);
-  spawnPowerups();
-  renderTagBar();
-  say(`${MODES[curModeIdx].n.toUpperCase()} ON ${MAPS[curMapIdx].n.toUpperCase()}!`, '#ffd166', 4);
-  sfx('chime');
-  netSend('round_sync', { phase, phaseT, curMapIdx, curModeIdx, teamScore, teams: Object.fromEntries(players.map(p => [p.id, p.team])) });
-}
-function castMapVote(idx) {
-  if (!me) return;
-  myMapVote = idx; votes.maps[me.id] = idx;
-  netSend('vote', { kind: 'map', val: idx });
-  renderLobbyBar();
-}
-function castModeVote(idx) {
-  if (!me) return;
-  myModeVote = idx; votes.modes[me.id] = idx;
-  netSend('vote', { kind: 'mode', val: idx });
-  renderLobbyBar();
-}
-function switchTeam(t) {
-  if (!me) return;
-  me.team = t;
-  const sp = pickSpawn(t);
-  me.x = sp.x; me.y = sp.y; me.inv = 0.5;
-  netSend('meta', packMyMeta());
-  say(`Joined ${t === 1 ? 'RED' : 'BLUE'} team!`, t === 1 ? '#ff758f' : '#74c0fc', 2);
-}
-function renderLobbyBar() {
-  const el = document.getElementById('lobbyBar');
-  if (!el || phase !== 'lobby') return;
-  const countMap = {}; for (const k in votes.maps) countMap[votes.maps[k]] = (countMap[votes.maps[k]] || 0) + 1;
-  const countMode = {}; for (const k in votes.modes) countMode[votes.modes[k]] = (countMode[votes.modes[k]] || 0) + 1;
-  el.innerHTML = `
-    <div class="lbTitle">
-      <span>LOBBY (WARMUP) — ${players.length} / ${MAX_PLAYERS} IN ROOM "${escHtml(curNetRoom)}"</span>
-      <span style="color:#8ce99a">NEXT MATCH: ${Math.max(0, Math.ceil(phaseT))}s</span>
-    </div>
-    <div class="actRow">
-      <button class="btn sm red" onclick="switchTeam(1)">Join Red</button>
-      <button class="btn sm blu" onclick="switchTeam(2)">Join Blue</button>
-      <button class="btn sm alt" onclick="toggleShop()">[B] Guns</button>
-      <button class="btn sm alt" onclick="openAuth('login')">Account</button>
-      <button class="btn sm alt" onclick="openNet()">Room Sync</button>
-      <button class="btn sm grn" onclick="startMatch()">Start Now</button>
-    </div>
-    <div class="voteRow">
-      <span class="vLbl">MAP:</span>
-      ${mapChoices.map(i => `<button class="vBtn ${myMapVote === i ? 'on' : ''}" onclick="castMapVote(${i})">${escHtml(MAPS[i].n)} <span class="cnt">${countMap[i] || 0}</span></button>`).join('')}
-    </div>
-    <div class="voteRow">
-      <span class="vLbl">MODE:</span>
-      ${modeChoices.map(i => `<button class="vBtn ${myModeVote === i ? 'on' : ''}" onclick="castModeVote(${i})">${escHtml(MODES[i].n)} <span class="cnt">${countMode[i] || 0}</span></button>`).join('')}
-    </div>`;
-}
-
-// ============================================================================
-// WEAPONS, PROJECTILES, GAMMA LAZER BEAM & DAMAGE
-// ============================================================================
-function getAimDistance(p, minD, maxD) {
-  if (p.id === me.id) {
-    if (assistTarget && assistTarget.dead <= 0) return cl(D(me, assistTarget), minD, maxD);
-    if (lastInputMode === 'touch' && tapAim.hasPoint) return cl(D(me, { x: tapAim.wx, y: tapAim.wy }), minD, maxD);
-    const wp = screenToWorld(mx, my);
-    return cl(D(me, wp), minD, maxD);
-  }
-  return cl(280, minD, maxD);
-}
-function spawnProj(p, w, ang, ox = 0, oy = 0, opts = {}) {
-  const col = opts.col || bulletColor(p, w);
-  const bx = p.x + Math.cos(p.a) * 18 + ox, by = p.y + Math.sin(p.a) * 18 + oy;
-  const isArc = !!(w.arc || opts.gren);
-  const spd = opts.v !== undefined ? opts.v : w.v;
-  // Non-arc bullets have infinite range until hitting a wall, player, turret, or arena border
-  const dur = isArc ? (opts.t !== undefined ? opts.t : w.t) : 15;
-  bul.push({
-    x: bx, y: by, sx: bx, sy: by,
-    tx: bx + Math.cos(ang) * spd * dur, ty: by + Math.sin(ang) * spd * dur,
-    vx: Math.cos(ang) * spd, vy: Math.sin(ang) * spd,
-    t: dur, maxT: dur, inf: !isArc, own: p.id, team: p.team, dmg: w.dmg, col,
-    aoe: w.aoe || 0, arc: isArc, pierce: w.pierce ? 1 : 0, burn: !!w.burn,
-    hitIds: w.pierce ? new Set() : null, r: opts.gren ? 7 : w.aoe ? 6 : 4, gren: !!opts.gren
-  });
-}
-function fireBeam(p, w, fromNet = false, netData = null) {
-  const x1 = p.x + Math.cos(p.a) * 18, y1 = p.y + Math.sin(p.a) * 18;
-  let x2 = x1, y2 = y1;
-  if (fromNet && netData && Number.isFinite(netData.x2)) {
-    x2 = netData.x2; y2 = netData.y2;
-  } else {
-    const step = 10, maxLen = AW * 1.5;
-    for (let d = step; d <= maxLen; d += step) {
-      const nx = x1 + Math.cos(p.a) * d, ny = y1 + Math.sin(p.a) * d;
-      if (pointInObs(nx, ny, true)) { x2 = nx; y2 = ny; break; }
-      x2 = nx; y2 = ny;
-    }
-  }
-  const bw = w.beamW || 28;
-  beams.push({ x1, y1, x2, y2, w: bw, col: '#39ff14', t: 0.14, maxT: 0.14, own: p.id });
-  paintBurst(x2, y2, 22, '#39ff14', p.team, 6, true);
-  // Damage enemy turrets touched by the player-wide beam
-  for (const tr of turrets) {
-    if (tr.own === p.id || (MODES[curModeIdx].team && tr.team === p.team)) continue;
-    if (distToSeg(tr.x, tr.y, x1, y1, x2, y2) <= bw / 2 + 14) {
-      tr.hp -= w.dmg;
-      if (tr.hp <= 0) { paintBurst(tr.x, tr.y, 34, '#39ff14', p.team, 10, true); netSend('turret_die', { tid: tr.id }); }
-    }
-  }
-  // Victim-authoritative beam damage (10 dmg per tick, 8 ticks/sec)
-  if (fromNet && phase === 'match' && me && me.dead <= 0 && me.inv <= 0 && p.id !== me.id) {
-    if (!(MODES[curModeIdx].team && p.team === me.team)) {
-      if (distToSeg(me.x, me.y, x1, y1, x2, y2) <= bw / 2 + 11) {
-        takeLocalDamage(p.id, w.dmg, '#39ff14', false);
+  splatCtx.globalAlpha = 1;
+  // Update turf ownership grid
+  if (team === 1 || team === 2) {
+    const gx = Math.floor(x / (AW / TURF_N)), gy = Math.floor(y / (AH / TURF_N));
+    const gr = Math.max(0, Math.floor(rad / (AW / TURF_N)));
+    for (let dy = -gr; dy <= gr; dy++) for (let dx = -gr; dx <= gr; dx++) {
+      const cx = gx + dx, cy = gy + dy;
+      if (cx >= 0 && cy >= 0 && cx < TURF_N && cy < TURF_N && dx * dx + dy * dy <= gr * gr + 1) {
+        turfGrid[cy * TURF_N + cx] = team;
       }
     }
   }
-  if (!fromNet && p.id === me.id) {
-    sfx('shoot', 1.85);
-    netSend('beam', { a: Math.round(p.a * 100) / 100, x1: Math.round(x1), y1: Math.round(y1), x2: Math.round(x2), y2: Math.round(y2) });
+  const n = Math.min(20, count || 6);
+  for (let i = 0; i < n; i++) {
+    const a = R(0, TAU), sp = R(45, Math.min(280, rad * 3.5));
+    parts.push({ x, y, vx: Math.cos(a) * sp, vy: Math.sin(a) * sp, sz: R(2.5, 5), col, t: R(0.18, 0.42) });
   }
+  if (parts.length > 260) parts.splice(0, parts.length - 260);
+  if (withWave) shockwaves.push({ x, y, r: 4, maxR: Math.max(16, rad * 1.15), col, t: 0.22, maxT: 0.22 });
 }
-function fireGun(p, netData = null) {
-  const fromNet = !!netData;
-  const w = curGun(p);
-  if (p.dead > 0 || (!fromNet && (p.rlT > 0 || p.cd > 0))) return;
-  if (!fromNet && p.ammo[p.slot] <= 0) { startReload(p); return; }
-  // Preserve 0.5s spawn shield even when shooting to prevent spawncamping
-  const spinMod = w.spin ? cl(1.8 - p.spinT * 0.7, 0.75, 1.8) : 1;
-  const rapidMod = p.rapidT > 0 ? 0.65 : 1;
-  p.cd = w.cd * spinMod * rapidMod;
-  p.flashT = 0.055;
-  if (!fromNet) p.ammo[p.slot]--;
 
-  if (w.beam) {
-    fireBeam(p, w, fromNet, netData);
-    if (!fromNet && p.ammo[p.slot] <= 0) startReload(p);
-    return;
-  }
-
-  const seed = fromNet ? (netData.seed || 1) : Math.floor(Math.random() * 0xffffffff);
-  const rng = seededRng(seed);
-  const aimDist = w.arc ? (fromNet ? (netData.aimDist || 320) : getAimDistance(p, 95, 470)) : 0;
-  const projV = w.arc ? (aimDist / w.t) : w.v;
-
-  const pxs = -Math.sin(p.a) * 6, pys = Math.cos(p.a) * 6;
-  if (w.dual) {
-    spawnProj(p, w, p.a + (rng() * 2 - 1) * w.sp, pxs, pys, { v: projV });
-    spawnProj(p, w, p.a + (rng() * 2 - 1) * w.sp, -pxs, -pys, { v: projV });
-  } else {
-    for (let i = 0; i < w.k; i++) spawnProj(p, w, p.a + (rng() * 2 - 1) * w.sp, 0, 0, { v: projV });
-  }
-  if (w.burst) { p.burstLeft = w.burst - 1; p.burstT = 0.055; p.burstSeed = seed + 17; }
-  if (p.id === me.id) sfx('shoot', w.cat === 'Sniper' ? 0.55 : w.cat === 'Shotgun' ? 0.7 : w.cat === 'SMG' ? 1.25 : 1);
-  if (!fromNet && p.ammo[p.slot] <= 0 && !w.burst) startReload(p);
-  if (!fromNet && p.id === me.id) netSend('fire', { a: Math.round(p.a * 100) / 100, slot: p.slot, seed, aimDist: Math.round(aimDist) });
-}
-function throwGrenade(p, netData = null) {
-  const fromNet = !!netData;
-  if (p.dead > 0 || (!fromNet && p.grenCd > 0)) return;
-  if (!fromNet) p.grenCd = 7;
-  const dist = fromNet ? 0 : getAimDistance(p, 75, 430);
-  const v = fromNet ? netData.v : (dist / 0.62);
-  spawnProj(p, { dmg: 90, v, t: 0.62, aoe: 102, arc: 1, burn: 0 }, p.a, 0, 0, { gren: true, v, t: 0.62 });
-  if (p.id === me.id) sfx('shoot', 0.45);
-  if (!fromNet && p.id === me.id) netSend('gren', { a: Math.round(p.a * 100) / 100, v: Math.round(v) });
-}
 function startReload(p) {
   const w = curGun(p);
   if (p.rlT > 0 || p.ammo[p.slot] >= w.mag) return;
   p.rlT = w.rl;
 }
+
+function spawnProj(p, w, a, remote) {
+  const col = (remote && remote.col) || paintColor(p);
+  const sx = p.x + Math.cos(p.a) * 18, sy = p.y + Math.sin(p.a) * 18;
+  if (w.arc) {
+    let tx, ty;
+    if (remote && Number.isFinite(remote.tx)) { tx = remote.tx; ty = remote.ty; }
+    else if (p.id === me.id && lastInputMode !== 'touch') {
+      const wp = screenToWorld(mx, my);
+      const dist = cl(Math.hypot(wp.x - p.x, wp.y - p.y), 80, 560);
+      tx = p.x + Math.cos(a) * dist; ty = p.y + Math.sin(a) * dist;
+    } else if (p.id === me.id && tapAim.hasPoint && tapAim.t > 0) {
+      const dist = cl(Math.hypot(tapAim.wx - p.x, tapAim.wy - p.y), 80, 560);
+      tx = p.x + Math.cos(a) * dist; ty = p.y + Math.sin(a) * dist;
+    } else {
+      tx = p.x + Math.cos(a) * 340; ty = p.y + Math.sin(a) * 340;
+    }
+    tx = cl(tx, 24, AW - 24); ty = cl(ty, 24, AH - 24);
+    const dist = Math.max(60, Math.hypot(tx - sx, ty - sy));
+    const ft = cl(dist / w.v, 0.22, 1.15);
+    bul.push({
+      x: sx, y: sy, vx: (tx - sx) / ft, vy: (ty - sy) / ft, tx, ty,
+      t: ft, maxT: ft, own: p.id, team: p.team, dmg: w.dmg, col,
+      aoe: w.aoe || 100, arc: true, r: w.r || 8, burn: !!w.burn
+    });
+    return;
+  }
+  bul.push({
+    x: sx, y: sy, vx: Math.cos(a) * w.v, vy: Math.sin(a) * w.v,
+    t: 12, maxT: 12, inf: true, own: p.id, team: p.team, dmg: w.dmg, col,
+    aoe: w.aoe || 0, arc: false, r: w.r || (w.cat === 'Sniper' ? 4.5 : 3.6),
+    hitIds: w.pierce ? new Set() : null, burn: !!w.burn
+  });
+}
+
+function fireBeam(p, w, isRemote, remoteData) {
+  const ang = remoteData ? remoteData.a : p.a;
+  const x1 = p.x + Math.cos(ang) * 18, y1 = p.y + Math.sin(ang) * 18;
+  let len = 0; const maxLen = 1400, step = 18;
+  let x2 = x1, y2 = y1;
+  while (len < maxLen) {
+    len += step;
+    const nx = x1 + Math.cos(ang) * len, ny = y1 + Math.sin(ang) * len;
+    if (pointInObs(nx, ny, true)) { x2 = nx; y2 = ny; break; }
+    x2 = nx; y2 = ny;
+  }
+  paintBurst(x2, y2, 22, '#39ff14', p.team, 6, true);
+  beams.push({ x1, y1, x2, y2, w: w.width || 28, t: 0.14, maxT: 0.14 });
+  if (p.id === me.id) sfx('laser');
+  // Victim-authoritative beam damage for local player
+  if (isRemote && me && me.dead <= 0 && phase === 'match' && !(MODES[curModeIdx].team && me.team === p.team)) {
+    const vx = x2 - x1, vy = y2 - y1, l2 = vx * vx + vy * vy || 1;
+    const t = cl(((me.x - x1) * vx + (me.y - y1) * vy) / l2, 0, 1);
+    const px = x1 + vx * t, py = y1 + vy * t;
+    if (Math.hypot(me.x - px, me.y - py) < (w.width || 28) / 2 + 11) {
+      takeLocalDamage(p.id, w.dmg, '#39ff14', false, false);
+    }
+  }
+}
+
+function fireGun(p, remote) {
+  const w = curGun(p);
+  if (!remote) {
+    if (p.cd > 0 || p.rlT > 0 || p.dead > 0) return;
+    if (p.ammo[p.slot] <= 0) { startReload(p); return; }
+  }
+  const cdMul = p.rapidT > 0 ? 0.62 : 1;
+  p.cd = w.cd * cdMul;
+  p.flashT = 0.06;
+  const col = (remote && remote.col) || paintColor(p);
+  if (w.beam) {
+    fireBeam(p, w, !!remote, remote);
+    if (!remote) netSend('beam', { a: p.a });
+    return;
+  }
+  const seed = (remote && remote.seed) || Math.floor(Math.random() * 1e9);
+  const rng = seededRng(seed);
+  if (!remote) {
+    p.ammo[p.slot]--;
+    if (p.ammo[p.slot] <= 0) startReload(p);
+  }
+  let tx, ty;
+  if (w.arc && !remote) {
+    const wp = lastInputMode === 'touch'
+      ? { x: tapAim.hasPoint ? tapAim.wx : p.x + Math.cos(p.a) * 340, y: tapAim.hasPoint ? tapAim.wy : p.y + Math.sin(p.a) * 340 }
+      : screenToWorld(mx, my);
+    const dist = cl(Math.hypot(wp.x - p.x, wp.y - p.y), 80, 560);
+    tx = cl(p.x + Math.cos(p.a) * dist, 24, AW - 24);
+    ty = cl(p.y + Math.sin(p.a) * dist, 24, AH - 24);
+  }
+  for (let i = 0; i < w.k; i++) {
+    spawnProj(p, w, p.a + (rng() * 2 - 1) * w.sp, remote || (w.arc ? { tx, ty, col } : { col }));
+  }
+  if (w.burst && w.burst > 1) { p.burstLeft = w.burst - 1; p.burstT = 0.055; p.burstSeed = seed + 17; }
+  if (!remote) {
+    sfx('shoot', w.cat === 'Sniper' ? 0.65 : w.cat === 'Shotgun' ? 0.72 : 1.0);
+    netSend('fire', { slot: p.slot, a: Math.round(p.a * 100) / 100, seed, col, ...(w.arc ? { tx: Math.round(tx), ty: Math.round(ty) } : {}) });
+  }
+}
+
+function throwGrenade(p, remote) {
+  if (!remote && (p.grenCd > 0 || p.dead > 0)) return;
+  if (!remote) p.grenCd = 7;
+  const col = (remote && remote.col) || paintColor(p);
+  let tx, ty;
+  if (remote && Number.isFinite(remote.tx)) { tx = remote.tx; ty = remote.ty; }
+  else {
+    const wp = lastInputMode === 'touch'
+      ? { x: tapAim.hasPoint ? tapAim.wx : p.x + Math.cos(p.a) * 300, y: tapAim.hasPoint ? tapAim.wy : p.y + Math.sin(p.a) * 300 }
+      : screenToWorld(mx, my);
+    const dist = cl(Math.hypot(wp.x - p.x, wp.y - p.y), 70, 440);
+    tx = cl(p.x + Math.cos(p.a) * dist, 24, AW - 24);
+    ty = cl(p.y + Math.sin(p.a) * dist, 24, AH - 24);
+  }
+  const ft = cl(Math.hypot(tx - p.x, ty - p.y) / 480, 0.35, 0.95);
+  bul.push({
+    x: p.x, y: p.y, vx: (tx - p.x) / ft, vy: (ty - p.y) / ft, tx, ty,
+    t: ft, maxT: ft, own: p.id, team: p.team, dmg: 105, col, aoe: 120, arc: true, gren: true, r: 8
+  });
+  if (!remote) { sfx('shoot', 0.6); netSend('gren', { a: Math.round(p.a * 100) / 100, tx: Math.round(tx), ty: Math.round(ty), col }); }
+}
+
 function explode(b) {
-  paintBurst(b.x, b.y, b.aoe * 0.92, b.col, b.team, 20, true);
-  if (D(b, cam) < 750) { sfx('boom'); shake = Math.max(shake, b.gren ? 5 : 7); }
+  paintBurst(b.x, b.y, b.aoe || 100, b.col, b.team, 22, true);
+  shake = Math.min(8, shake + 3.5);
+  sfx('boom');
   // Victim-authoritative splash damage
-  if (phase === 'match' && me && me.dead <= 0 && me.inv <= 0 && b.own !== me.id) {
-    if (!(MODES[curModeIdx].team && me.team === b.team)) {
-      const d = D(me, b);
-      if (d <= b.aoe) {
-        const dmg = Math.round(b.dmg * cl(1 - d / (b.aoe * 1.18), 0.28, 1));
-        if (dmg > 0) takeLocalDamage(b.own, dmg, b.col, b.burn);
-      }
+  if (phase === 'match' && me && me.dead <= 0 && b.own !== me.id && !(MODES[curModeIdx].team && b.team === me.team)) {
+    const d = D(me, b);
+    if (d < (b.aoe || 100)) {
+      const dmg = Math.max(12, Math.round((b.dmg || 90) * (1 - (d / (b.aoe || 100)) * 0.55)));
+      takeLocalDamage(b.own, dmg, b.col, !!b.burn, false);
     }
   }
+  for (const tr of turrets) {
+    if (tr.own === b.own || (MODES[curModeIdx].team && tr.team === b.team)) continue;
+    if (D(tr, b) < (b.aoe || 100)) { tr.hp -= b.dmg || 75; if (tr.hp <= 0) netSend('turret_die', { tid: tr.id }); }
+  }
 }
-function takeLocalDamage(attackerId, dmg, col, burn = false, ignoreInv = false) {
-  if (phase !== 'match' || !me || me.dead > 0 || (!ignoreInv && me.inv > 0)) return;
-  let rem = dmg;
+
+function takeLocalDamage(atkId, dmg, col, burn, isDot) {
+  if (!me || me.dead > 0 || phase !== 'match' || me.inv > 0) return;
+  let remDmg = dmg;
   if (me.shield > 0) {
-    const abs = Math.min(me.shield, rem);
-    me.shield -= abs; rem -= abs;
+    const abs = Math.min(me.shield, remDmg);
+    me.shield -= abs; remDmg -= abs;
   }
-  me.hp -= rem;
+  me.hp -= remDmg;
   me.regenDelay = 2.2;
-  hurtT = 0.28;
-  shake = Math.max(shake, 3.5);
-  sfx('hurt');
-  if (burn) { me.burnT = 1.6; me.burnTick = 0.45; me.burnBy = attackerId; }
-  floatTxt.push({ x: me.x + R(-10, 10), y: me.y - 18, vy: -38, t: 0.6, txt: '-' + dmg, col: '#ff595e' });
-  for (let i = 0; i < 6; i++) parts.push({ x: me.x, y: me.y, vx: R(-110, 110), vy: R(-110, 110), t: 0.3, col, sz: 4 });
-  const atk = players.find(p => p.id === attackerId);
+  hurtT = Math.min(0.45, hurtT + 0.25);
+  paintBurst(me.x, me.y, 18, col || '#ff4d6d', 0, 6, false);
+  floatTxt.push({ x: me.x + R(-10, 10), y: me.y - 16, vy: -32, txt: '-' + Math.round(dmg), col: '#ff758f', t: 0.65 });
+  if (burn && !isDot) { me.burnT = 2.2; me.burnTick = 0.45; me.burnBy = atkId; }
   const lethal = me.hp <= 0;
-  netSend('dmg_taken', { atk: attackerId, dmg, col, burn: !!burn, lethal });
-  if (lethal) handleTag(me, atk, col, false);
-}
-function addKillFeed(killerName, victimName, col) {
-  feed.unshift({ k: killerName, v: victimName, col, t: 4.8 });
-  if (feed.length > 5) feed.pop();
-}
-function handleTag(victim, killer, col, fromNet = false) {
-  victim.dead = 2.6; victim.hp = 0; victim.deaths++; victim.streak = 0;
-  paintBurst(victim.x, victim.y, 48, col, killer ? killer.team : 0, 16, true);
-  if (MODES[curModeIdx].id === 'KC') {
-    tags.push({ x: victim.x, y: victim.y, team: victim.team, t: 16 });
+  if (lethal) {
+    me.hp = 0; me.dead = 2.5; me.deaths++; me.streak = 0;
+    SAVE.totalDeaths++; saveData();
+    handleTag(me, players.find(p => p.id === atkId), col || '#fff', false);
   }
-  if (victim.id === me.id) { SAVE.totalDeaths++; saveData(); }
+  netSend('dmg_taken', { atk: atkId, dmg: Math.round(dmg), lethal, col });
+}
+
+function handleTag(victim, killer, col, isRemoteReport) {
+  if (victim) paintBurst(victim.x, victim.y, 44, col || '#fff', killer ? killer.team : 0, 16, true);
+  if (victim && MODES[curModeIdx].id === 'KC') {
+    tags.push({ x: victim.x, y: victim.y, team: victim.team, t: 18 });
+  }
   if (killer) {
-    killer.tags++; killer.streak++; killer.score += 100;
-    addKillFeed(killer.name, victim.name, col);
-    if (MODES[curModeIdx].team && MODES[curModeIdx].id === 'TDM') {
-      teamScore[killer.team] = (teamScore[killer.team] || 0) + 1;
-      if (isHost() && teamScore[killer.team] >= MODES[curModeIdx].target) startLobby(true);
-    } else if (!MODES[curModeIdx].team && killer.tags >= MODES[curModeIdx].target && isHost()) {
-      startLobby(true);
-    }
+    killer.tags++; killer.cumTags++; killer.streak++; killer.score += 100;
+    if (MODES[curModeIdx].id === 'TDM') teamScore[killer.team] = (teamScore[killer.team] || 0) + 1;
     if (killer.id === me.id) {
-      sfx('tag'); hitMarkT = 0.3;
-      // Cumulative BIG Paintball-style tag progress (never resets on death!)
+      SAVE.credits += 45; SAVE.totalTags++; grantXp(35); saveData();
+      sfx('tag');
       for (const r of TAG_REWARDS) {
-        me.tagProgress[r.id] = (me.tagProgress[r.id] || 0) + 1;
-        if (me.tagProgress[r.id] >= r.req) {
-          me.tagProgress[r.id] -= r.req;
-          me.tagsReady[r.id] = (me.tagsReady[r.id] || 0) + 1;
-          say(`${r.n} READY! [${r.key}]`, '#ffd166', 2.8);
+        if (killer.cumTags % r.req === 0) {
+          killer.tagsReady[r.id] = (killer.tagsReady[r.id] || 0) + 1;
+          say(`${r.ico} ${r.n.toUpperCase()} READY! [${r.key}]`, '#ffd166', 3.2);
           sfx('chime');
         }
       }
-      renderTagBar();
       if (multiTagT > 0) multiTagCount++; else multiTagCount = 1;
-      multiTagT = 4.5;
-      const callouts = ['', '', 'DOUBLE TAG!', 'TRIPLE TAG!!', 'QUAD TAG!!!', 'UNSTOPPABLE!!'];
-      if (multiTagCount >= 2) say(callouts[Math.min(multiTagCount, callouts.length - 1)], '#ff9f1c', 3.0);
-      const bonus = killer.streak >= 3 ? 15 : 0;
-      SAVE.credits += 25 + bonus; SAVE.totalTags++; SAVE.bTags++; grantXp(30);
-      saveData();
+      multiTagT = 3.2;
+      if (multiTagCount === 2) say('DOUBLE TAG!', '#4cc9f0', 2.2);
+      else if (multiTagCount === 3) say('TRIPLE TAG!!', '#ff9f1c', 2.4);
+      else if (multiTagCount >= 4) say(`MEGA x${multiTagCount} TAG!!`, '#ff4d6d', 2.6);
+      renderTagBar();
     }
+    feed.unshift({ k: killer.name, v: victim ? victim.name : 'Target', col: teamColor(killer), t: 5.5 });
+    if (feed.length > 5) feed.pop();
   }
-  if (!fromNet && victim.id === me.id) netSend('tag', { atk: killer ? killer.id : null, col });
+  if (victim && victim.id === me.id && !isRemoteReport) renderTagBar();
 }
 
 // ============================================================================
-// CUMULATIVE TAG REWARDS (BIG Paintball Dock)
+// TAG REWARDS DOCK, CHAT (MAX 8 DOM NODES), LOBBY, VOTING & ROUNDS
 // ============================================================================
-function toggleTagDock() {
-  tagCollapsed = !tagCollapsed;
-  document.getElementById('tagBar').classList.toggle('collapsed', tagCollapsed);
-  document.getElementById('tgToggle').textContent = tagCollapsed ? '↑' : '↓';
-}
 function renderTagBar() {
   const row = document.getElementById('tgRow');
   if (!row || !me) return;
   row.innerHTML = TAG_REWARDS.map(r => {
     const ready = me.tagsReady[r.id] || 0;
-    const prog = me.tagProgress[r.id] || 0;
-    const pct = ready > 0 ? 100 : cl(prog / r.req * 100, 0, 100);
+    const prog = me.cumTags % r.req;
+    const pct = ready > 0 ? 100 : (prog / r.req) * 100;
     return `<button class="tgCard ${ready > 0 ? 'ready' : ''}" onclick="useTagReward('${r.id}')">
       <span class="tgKey">${r.key}</span>
       <span class="tgIco">${r.ico}</span>
       <span class="tgName">${r.n}</span>
-      <span class="tgProg">${ready > 0 ? `READY x${ready}` : `${prog}/${r.req} TAGS`}</span>
+      <span class="tgProg">${ready > 0 ? `READY x${ready}` : `${prog}/${r.req} Tags`}</span>
       <span class="tgFillWrap"><span class="tgFill" style="width:${pct}%"></span></span>
     </button>`;
   }).join('');
 }
+function toggleTagDock() {
+  const bar = document.getElementById('tagBar');
+  const btn = document.getElementById('tgToggle');
+  bar.classList.toggle('collapsed');
+  btn.textContent = bar.classList.contains('collapsed') ? '↑' : '↓';
+}
 function useTagReward(id) {
   if (!me || me.dead > 0 || (me.tagsReady[id] || 0) <= 0) return;
   me.tagsReady[id]--;
+  const col = paintColor(me);
   if (id === 'radar') {
-    radarT = 10; say('📡 RADAR ACTIVE (10s)!', '#4cc9f0', 2.8); sfx('chime');
+    radarT = 10; say('📡 RADAR SCAN ACTIVE (10s)!', '#4cc9f0', 2.6); sfx('chime');
   } else if (id === 'turret') {
-    const tx = cl(me.x + Math.cos(me.a) * 34, 24, AW - 24), ty = cl(me.y + Math.sin(me.a) * 34, 24, AH - 24);
-    const tid = myId + '_t' + (turretSeq++);
-    turrets.push({ id: tid, x: tx, y: ty, own: me.id, team: me.team, hp: 120, cd: 0, a: me.a, col: teamColor(me), t: 32 });
-    say('🔫 PAINT TURRET DEPLOYED!', '#ffd166', 2.5); sfx('chime');
-    netSend('turret', { id: tid, x: Math.round(tx), y: Math.round(ty), col: teamColor(me) });
+    const tid = myId + '_tr_' + Date.now();
+    const tx = cl(me.x + Math.cos(me.a) * 34, 40, AW - 40), ty = cl(me.y + Math.sin(me.a) * 34, 40, AH - 40);
+    turrets.push({ id: tid, x: tx, y: ty, own: me.id, team: me.team, hp: 120, cd: 0, a: me.a, col, t: 32 });
+    netSend('turret', { id: tid, x: tx, y: ty, col });
+    say('🤖 PAINT TURRET DEPLOYED!', '#ffd166', 2.5); sfx('chime');
   } else if (id === 'air') {
-    const wp = lastInputMode === 'touch' && tapAim.hasPoint ? { x: tapAim.wx, y: tapAim.wy } : screenToWorld(mx, my);
-    const cx = cl(wp.x, 80, AW - 80), cy = cl(wp.y, 80, AH - 80);
-    for (let i = 0; i < 6; i++) {
-      airDrops.push({ x: cl(cx + R(-130, 130), 40, AW - 40), y: cl(cy + R(-130, 130), 40, AH - 40), t: 0.45 + i * 0.24, col: teamColor(me), own: me.id, team: me.team });
-    }
-    say('💥 AIR SPLAT INBOUND!', '#ff9f1c', 2.8); sfx('boom');
-    netSend('air', { x: Math.round(cx), y: Math.round(cy), col: teamColor(me) });
+    const wp = lastInputMode === 'touch'
+      ? { x: tapAim.hasPoint ? tapAim.wx : me.x, y: tapAim.hasPoint ? tapAim.wy : me.y }
+      : screenToWorld(mx, my);
+    const ax = cl(wp.x, 80, AW - 80), ay = cl(wp.y, 80, AH - 80);
+    for (let i = 0; i < 6; i++) airDrops.push({ x: cl(ax + R(-130, 130), 40, AW - 40), y: cl(ay + R(-130, 130), 40, AH - 40), t: 0.45 + i * 0.24, col, own: me.id, team: me.team });
+    netSend('air', { x: ax, y: ay, col });
+    say('✈️ AIR SPLAT INBOUND!', '#ff9f1c', 2.5); sfx('boom');
   } else if (id === 'nuke') {
-    nukeFlash = 0.65; shake = 10; sfx('boom');
-    paintBurst(me.x, me.y, 260, teamColor(me), me.team, 30, true);
-    say('⭐ MEGA SPLASH DETONATED!', '#ff4d6d', 3.4);
-    netSend('nuke', { x: Math.round(me.x), y: Math.round(me.y), col: teamColor(me) });
+    nukeFlash = 0.55; shake = 8;
+    paintBurst(me.x, me.y, 260, col, me.team, 28, true);
+    netSend('nuke', { x: me.x, y: me.y, col });
+    say('💥 MEGA SPLASH!', '#ff4d6d', 3.0); sfx('boom');
   }
   renderTagBar();
 }
 
+function say(txt, col = '#fff', t = 3) {
+  msgs.push({ txt, col, t });
+  if (msgs.length > 4) msgs.shift();
+}
+function openChat() {
+  chatOpen = true; mouseDown = false; touchFiring = false;
+  document.getElementById('chatForm').hidden = false;
+  const inp = document.getElementById('chatInput');
+  inp.focus();
+}
+function closeChat() {
+  chatOpen = false;
+  document.getElementById('chatForm').hidden = true;
+  document.getElementById('chatInput').blur();
+}
+function pushChatMsg(name, text, col, sys) {
+  const wrap = document.getElementById('chatMsgs');
+  if (!wrap) return;
+  while (wrap.children.length >= 8) wrap.removeChild(wrap.firstChild);
+  const row = document.createElement('div');
+  row.className = 'chatRow' + (sys ? ' sys' : '');
+  row.style.borderLeftColor = col || '#ffd166';
+  row.textContent = sys ? text : `${name}: ${text}`;
+  wrap.appendChild(row);
+}
+
+function calcTurf() {
+  let r = 0, b = 0;
+  for (let i = 0; i < turfGrid.length; i++) {
+    if (turfGrid[i] === 1) r++; else if (turfGrid[i] === 2) b++;
+  }
+  const tot = Math.max(1, r + b);
+  return { r: Math.round((r / tot) * 100), b: Math.round((b / tot) * 100) };
+}
+function joinTeam(t) {
+  if (!me) return;
+  me.team = t;
+  const sp = pickSpawn(t); me.x = me.tx = sp.x; me.y = me.ty = sp.y;
+  netSend('meta', packMyMeta());
+  renderLobbyBar();
+}
+function voteMap(i) {
+  if (!me) return;
+  votes.maps[me.id] = i;
+  netSend('vote', { kind: 'map', val: i });
+  renderLobbyBar();
+}
+function voteMode(i) {
+  if (!me) return;
+  votes.modes[me.id] = i;
+  netSend('vote', { kind: 'mode', val: i });
+  renderLobbyBar();
+}
+function renderLobbyBar() {
+  const el = document.getElementById('lobbyBar');
+  if (!el || !me) return;
+  if (phase !== 'lobby') { el.hidden = true; return; }
+  el.hidden = false;
+  const mapCounts = MAPS.map((_, i) => Object.values(votes.maps).filter(v => v === i).length);
+  const modeCounts = MODES.map((_, i) => Object.values(votes.modes).filter(v => v === i).length);
+  const myMv = votes.maps[me.id], myMd = votes.modes[me.id];
+  const secLeft = Math.max(0, Math.ceil(phaseT));
+  el.innerHTML = `
+    <div class="lbTitle">
+      <span>LOBBY (${escHtml(curNetRoom.toUpperCase())}) · ${players.length}/${MAX_PLAYERS} PLAYERS · STARTING IN ${secLeft}s</span>
+      <span style="font-size:10.5px;color:${netOnline ? '#69db7c' : '#ffd166'}">● ${netOnline ? 'ONLINE' : 'CONNECTING'}</span>
+    </div>
+    <div class="actRow">
+      <button class="btn sm ${me.team === 1 ? 'red' : 'alt'}" onclick="joinTeam(1)">Join Red</button>
+      <button class="btn sm ${me.team === 2 ? 'blu' : 'alt'}" onclick="joinTeam(2)">Join Blue</button>
+      <button class="btn sm alt" onclick="toggleShop()">[B] Guns</button>
+      <button class="btn sm alt" onclick="openAuth('login')">Account</button>
+      <button class="btn sm alt" onclick="openNet()">Room</button>
+      ${isHost() ? `<button class="btn sm grn" onclick="startMatch()">Start Now</button>` : ''}
+    </div>
+    <div class="voteRow"><span class="vLbl">MAP</span>${MAPS.map((m, i) => `<button class="vBtn ${myMv === i ? 'on' : ''}" onclick="voteMap(${i})">${escHtml(m.n)} <span class="cnt">${mapCounts[i]}</span></button>`).join('')}</div>
+    <div class="voteRow"><span class="vLbl">MODE</span>${MODES.map((m, i) => `<button class="vBtn ${myMd === i ? 'on' : ''}" onclick="voteMode(${i})">${escHtml(m.n)} <span class="cnt">${modeCounts[i]}</span></button>`).join('')}</div>`;
+}
+function startLobby(showEnd) {
+  if (showEnd) {
+    SAVE.matches++;
+    const tf = MODES[curModeIdx].id === 'TURF' ? calcTurf() : null;
+    const redVal = tf ? tf.r : (teamScore[1] || 0);
+    const bluVal = tf ? tf.b : (teamScore[2] || 0);
+    const won = MODES[curModeIdx].team
+      ? ((me.team === 1 && redVal >= bluVal) || (me.team === 2 && bluVal >= redVal))
+      : ([...players].sort((a, b) => b.tags - a.tags)[0]?.id === me.id);
+    if (won) { SAVE.wins++; SAVE.credits += 150; grantXp(80); }
+    saveData();
+    const re = document.getElementById('roundEnd');
+    document.getElementById('reTitle').textContent = won ? 'VICTORY!' : 'MATCH OVER';
+    document.getElementById('reSub').textContent = won ? '+$150 Win Bonus · Returning to Lobby...' : 'Good game! Returning to Lobby...';
+    re.hidden = false;
+    setTimeout(() => { re.hidden = true; }, 3200);
+  }
+  phase = 'lobby'; phaseT = 30;
+  votes = { maps: {}, modes: {} };
+  teamScore = { 1: 0, 2: 0 };
+  if (me) resetPlayerForRound(me);
+  renderLobbyBar(); renderTagBar();
+  if (isHost()) netSend('round_sync', { phase, phaseT, curMapIdx, curModeIdx, teamScore, teams: Object.fromEntries(players.map(p => [p.id, p.team])) });
+}
+function startMatch() {
+  let winMap = curMapIdx, bestM = -1;
+  MAPS.forEach((_, i) => { const c = Object.values(votes.maps).filter(v => v === i).length; if (c > bestM) { bestM = c; winMap = i; } });
+  let winMode = curModeIdx, bestMd = -1;
+  MODES.forEach((_, i) => { const c = Object.values(votes.modes).filter(v => v === i).length; if (c > bestMd) { bestMd = c; winMode = i; } });
+  if (bestM === 0) winMap = curMapIdx;
+  if (bestMd === 0) winMode = curModeIdx;
+  curModeIdx = winMode;
+  loadMap(winMap);
+  phase = 'match'; phaseT = 180;
+  teamScore = { 1: 0, 2: 0 };
+  if (me) resetPlayerForRound(me);
+  document.getElementById('lobbyBar').hidden = true;
+  renderTagBar();
+  say(`${MODES[curModeIdx].n.toUpperCase()} ON ${MAPS[curMapIdx].n.toUpperCase()} — GO!`, '#ffd166', 3.5);
+  netSend('round_sync', { phase, phaseT, curMapIdx, curModeIdx, teamScore, teams: Object.fromEntries(players.map(p => [p.id, p.team])) });
+}
+
 // ============================================================================
-// LOCAL MULTI-TAB SYNC (BroadcastChannel Only — Zero Supabase!)
+// SHARED ONLINE LOBBY (MQTT over WSS) + LOCAL MULTI-TAB SYNC (BroadcastChannel)
 // ============================================================================
 const bc = typeof BroadcastChannel !== 'undefined' ? new BroadcastChannel('pha_arena_local_v2') : null;
+const MQTT_BROKERS = [
+  'wss://broker.emqx.io:8084/mqtt',
+  'wss://broker.hivemq.com:8884/mqtt',
+  'wss://test.mosquitto.org:8081/mqtt'
+];
 let curNetRoom = 'public';
 let lastSentPos = null, lastSentMeta = '';
+let mqttClient = null, mqttBrokerIdx = 0, mqttSubTopic = '', netOnline = false;
+let mqttErrStreak = 0, msgSeq = 0, lastWhoAsk = 0, mqttRetryTimer = null;
+let netStatusTxt = 'Connecting to shared lobby...';
+const seenMids = new Set(), seenMidQueue = [];
+
+function normRoom(raw) {
+  return String(raw || 'public').trim().replace(/[^a-z0-9_-]/gi, '').slice(0, 24).toLowerCase() || 'public';
+}
+function roomTopic(r) {
+  return `pha_arena_v2/r/${normRoom(r)}`;
+}
+function rememberMid(mid) {
+  if (!mid) return true;
+  if (seenMids.has(mid)) return false;
+  seenMids.add(mid); seenMidQueue.push(mid);
+  if (seenMidQueue.length > 300) seenMids.delete(seenMidQueue.shift());
+  return true;
+}
+function setNetStatus(txt) {
+  netStatusTxt = txt;
+  const el = document.getElementById('netStatus');
+  if (el) el.textContent = txt;
+}
+function subscribeCurrentRoom() {
+  if (!mqttClient || !mqttClient.connected) return;
+  const nextTopic = roomTopic(curNetRoom);
+  if (mqttSubTopic && mqttSubTopic !== nextTopic) {
+    try { mqttClient.unsubscribe(mqttSubTopic); } catch (e) {}
+  }
+  mqttSubTopic = nextTopic;
+  mqttClient.subscribe(nextTopic, { qos: 0 }, err => {
+    if (err) {
+      setNetStatus(`Online subscribe issue — local sync active in room "${curNetRoom}"`);
+      return;
+    }
+    setNetStatus(`Online in shared room "${curNetRoom}"`);
+    if (phase === 'lobby') renderLobbyBar();
+    if (me) {
+      netSend('state', packMyState());
+      netSend('who', {});
+    }
+  });
+}
+function connectOnline() {
+  if (typeof mqtt === 'undefined') {
+    setNetStatus(`Loading online sync... (local active in "${curNetRoom}")`);
+    if (!mqttRetryTimer) {
+      mqttRetryTimer = setTimeout(() => { mqttRetryTimer = null; if (!netOnline) connectOnline(); }, 1800);
+    }
+    return;
+  }
+  if (mqttClient) {
+    try { mqttClient.end(true); } catch (e) {}
+    mqttClient = null;
+  }
+  const url = MQTT_BROKERS[mqttBrokerIdx % MQTT_BROKERS.length];
+  setNetStatus(`Connecting to shared room "${curNetRoom}"...`);
+  try {
+    const client = mqtt.connect(url, {
+      clientId: 'pha_' + myId + '_' + Math.floor(Math.random() * 100000),
+      clean: true,
+      connectTimeout: 6500,
+      reconnectPeriod: 3500
+    });
+    mqttClient = client;
+    client.on('connect', () => {
+      if (mqttClient !== client) return;
+      netOnline = true;
+      mqttErrStreak = 0;
+      subscribeCurrentRoom();
+    });
+    client.on('message', (topic, buf) => {
+      const topicRoom = normRoom(String(topic || '').slice(String(topic || '').lastIndexOf('/') + 1));
+      if (mqttClient !== client || topicRoom !== curNetRoom) return;
+      try {
+        const raw = typeof buf === 'string' ? buf : new TextDecoder().decode(buf);
+        handleNet(JSON.parse(raw));
+      } catch (e) {}
+    });
+    client.on('close', () => {
+      if (mqttClient !== client) return;
+      const wasOnline = netOnline;
+      netOnline = false;
+      setNetStatus(`Reconnecting to shared room "${curNetRoom}"...`);
+      if (phase === 'lobby') renderLobbyBar();
+      if (!wasOnline && ++mqttErrStreak >= 1 && MQTT_BROKERS.length > 1) {
+        mqttErrStreak = 0;
+        mqttBrokerIdx = (mqttBrokerIdx + 1) % MQTT_BROKERS.length;
+        setTimeout(() => { if (!netOnline && mqttClient === client) connectOnline(); }, 700);
+      }
+    });
+    client.on('error', () => {
+      if (mqttClient !== client) return;
+      netOnline = false;
+    });
+  } catch (e) {
+    netOnline = false;
+    setNetStatus(`Local multi-tab sync active in room "${curNetRoom}"`);
+  }
+}
 
 function isHost() {
   const ids = players.map(p => p.id).sort();
@@ -1614,6 +1546,7 @@ function ensureRemote(id, d) {
     rem.x = rem.tx = Number.isFinite(d.x) ? d.x : AW / 2;
     rem.y = rem.ty = Number.isFinite(d.y) ? d.y : AH / 2;
     rem.a = rem.ta = d.a || 0;
+    rem.lastSeen = performance.now();
     players.push(rem);
     say(`${rem.name} joined!`, '#4cc9f0', 2.8);
     if (phase === 'lobby') renderLobbyBar();
@@ -1625,13 +1558,32 @@ function ensureRemote(id, d) {
   return rem;
 }
 function netSend(ev, payload) {
-  if (!me || !bc) return;
-  try { bc.postMessage({ ev, from: me.id, room: curNetRoom, payload, ts: Date.now() }); } catch (e) {}
+  if (!me) return;
+  const pkt = { ev, from: me.id, room: curNetRoom, payload, ts: Date.now(), _m: myId + '_' + (++msgSeq) };
+  if (bc) {
+    try { bc.postMessage(pkt); } catch (e) {}
+  }
+  if (mqttClient && mqttClient.connected) {
+    try { mqttClient.publish(roomTopic(curNetRoom), JSON.stringify(pkt), { qos: 0 }); } catch (e) {}
+  }
 }
 function handleNet(msg) {
-  if (!me || !msg || !msg.from || msg.from === me.id || msg.room !== curNetRoom) return;
+  if (!me || !msg || !msg.from || msg.from === me.id || normRoom(msg.room) !== curNetRoom) return;
+  if (!rememberMid(msg._m)) return;
   const d = msg.payload || {};
   let rem = players.find(p => p.id === msg.from);
+  if (msg.ev === 'who') {
+    netSend('state', packMyState());
+    if (isHost()) {
+      netSend('round_sync', { phase, phaseT, curMapIdx, curModeIdx, teamScore, teams: Object.fromEntries(players.map(p => [p.id, p.team])) });
+    }
+    return;
+  }
+  if (msg.ev === 'bye') {
+    players = players.filter(p => p.id !== msg.from);
+    if (phase === 'lobby') renderLobbyBar();
+    return;
+  }
   if (msg.ev === 'state') {
     rem = ensureRemote(msg.from, d);
     if (!rem) return;
@@ -1641,7 +1593,11 @@ function handleNet(msg) {
     rem.gun = d.gun; rem.sec = d.sec; rem.slot = d.slot; rem.paint = d.paint;
     rem.tags = d.tags; rem.deaths = d.deaths; rem.score = d.score; rem.streak = d.streak;
   } else if (msg.ev === 'pos') {
-    if (!rem) return;
+    if (!rem) {
+      const tNow = performance.now();
+      if (tNow - lastWhoAsk > 2000) { lastWhoAsk = tNow; netSend('who', {}); }
+      return;
+    }
     rem.lastSeen = performance.now();
     if (Number.isFinite(d.x)) rem.tx = d.x;
     if (Number.isFinite(d.y)) rem.ty = d.y;
@@ -1697,24 +1653,26 @@ function handleNet(msg) {
   }
 }
 if (bc) bc.onmessage = e => handleNet(e.data);
+addEventListener('pagehide', () => { if (me) netSend('bye', {}); });
 
 function openNet() {
   document.getElementById('nRoom').value = curNetRoom;
-  document.getElementById('netStatus').textContent = `Local multi-tab sync active in room "${curNetRoom}"`;
+  document.getElementById('netStatus').textContent = netStatusTxt;
   document.getElementById('netModal').hidden = false;
 }
 function closeNet() { document.getElementById('netModal').hidden = true; }
 function applyRoomName() {
-  const r = (document.getElementById('nRoom').value.trim() || 'public').replace(/[^a-z0-9_-]/gi, '').slice(0, 24) || 'public';
+  const r = normRoom(document.getElementById('nRoom').value);
   curNetRoom = r;
   players = players.filter(p => !p.isRemote);
-  document.getElementById('netStatus').textContent = `Switched to local room "${curNetRoom}"`;
-  say(`Switched to local room "${curNetRoom}"`, '#8ce99a', 2.4);
+  subscribeCurrentRoom();
+  setNetStatus(netOnline ? `Online in shared room "${curNetRoom}"` : `Switched to room "${curNetRoom}" (local sync)`);
+  say(`Switched to room "${curNetRoom}"`, '#8ce99a', 2.4);
   if (phase === 'lobby') renderLobbyBar();
-  if (me) netSend('state', packMyState());
+  if (me) { netSend('state', packMyState()); netSend('who', {}); }
 }
 function copyInviteLink() {
-  const room = (document.getElementById('nRoom').value.trim() || curNetRoom || 'public').replace(/[^a-z0-9_-]/gi, '') || 'public';
+  const room = normRoom(document.getElementById('nRoom').value || curNetRoom);
   const link = location.origin + location.pathname + '?room=' + encodeURIComponent(room);
   try {
     const ta = document.createElement('textarea');
@@ -1735,18 +1693,21 @@ function update(dt) {
   DT = dt; T0 += dt;
   hitMarkT = Math.max(0, hitMarkT - dt); hurtT = Math.max(0, hurtT - dt);
   multiTagT = Math.max(0, multiTagT - dt);
-  radarT = Math.max(0, radarT - dt); nukeFlash = Math.max(0, nukeFlash - dt); shake = Math.max(0, shake - 22 * dt);
+  shake = Math.max(0, shake - dt * 18); nukeFlash = Math.max(0, nukeFlash - dt * 1.6);
+  radarT = Math.max(0, radarT - dt);
   tapAim.t = Math.max(0, tapAim.t - dt); tapAim.rippleT = Math.max(0, tapAim.rippleT - dt);
-  if (roundEndT > 0) { roundEndT -= dt; if (roundEndT <= 0) document.getElementById('roundEnd').hidden = true; }
-
+  const prevSec = Math.floor(phaseT);
   if (isHost()) {
     phaseT -= dt;
     if (phaseT <= 0) {
       if (phase === 'lobby') startMatch();
       else startLobby(true);
-    } else if (phase === 'lobby' && Math.floor(phaseT) !== Math.floor(phaseT + dt)) {
-      renderLobbyBar();
     }
+  } else {
+    phaseT = Math.max(0.1, phaseT - dt);
+  }
+  if (phase === 'lobby' && Math.floor(phaseT) !== prevSec) {
+    renderLobbyBar();
   }
 
   const typing = chatOpen || (document.activeElement && document.activeElement.tagName === 'INPUT');
@@ -1831,7 +1792,7 @@ function update(dt) {
     }
   }
   const prevLen = players.length;
-  players = players.filter(p => !p.isRemote || now - p.lastSeen < 8500);
+  players = players.filter(p => !p.isRemote || now - p.lastSeen < 16000);
   if (players.length !== prevLen && phase === 'lobby') renderLobbyBar();
 
   // Out-of-combat health regeneration (2.2s delay after taking damage)
@@ -1972,8 +1933,9 @@ function update(dt) {
   metaT -= dt;
   const curMeta = packMyMeta(), metaStr = JSON.stringify(curMeta);
   if (metaStr !== lastSentMeta || metaT <= 0) {
-    lastSentMeta = metaStr; metaT = 3.5;
+    lastSentMeta = metaStr; metaT = 2.0;
     netSend('meta', curMeta);
+    if (netOnline && players.length < 2 && now - lastWhoAsk > 5000) { lastWhoAsk = now; netSend('who', {}); }
   }
   syncT -= dt;
   if (syncT <= 0 && isHost()) {
@@ -2953,6 +2915,7 @@ function startGame() {
   if (n) { SAVE.name = n.slice(0, 16); saveData(); }
   document.getElementById('intro').hidden = true;
   document.getElementById('tagBar').hidden = false;
+  document.getElementById('chatBox').hidden = false;
   started = true;
   loadMap(0);
   me = mkPlayer({ id: myId, name: SAVE.name, team: 1, gun: SAVE.eqGun, sec: SAVE.eqSec, paint: SAVE.eqPaint });
@@ -2963,8 +2926,9 @@ function startGame() {
   syncTouchUI();
   updateLeaderboard();
   pushChatMsg('', 'Press [T] or tap CHAT to talk (max 8 msgs).', '#4cc9f0', true);
+  connectOnline();
   netSend('state', packMyState());
-  say(`Room "${curNetRoom}" (Local Sync) · [T] Chat · [B] Guns & Settings!`, '#ffd166', 4.5);
+  say(`Room "${curNetRoom}" · [T] Chat · [B] Guns & Settings!`, '#ffd166', 4.5);
 }
 
 window.onload = function () {
@@ -2972,7 +2936,7 @@ window.onload = function () {
   initPatterns();
   try {
     const qp = new URLSearchParams(location.search).get('room');
-    if (qp) curNetRoom = qp.replace(/[^a-z0-9_-]/gi, '').slice(0, 24) || 'public';
+    if (qp) curNetRoom = normRoom(qp);
   } catch (e) {}
   loadData();
   document.getElementById('nameIn').addEventListener('keydown', e => { if (e.key === 'Enter') startGame(); });
